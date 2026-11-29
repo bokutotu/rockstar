@@ -91,7 +91,12 @@ impl Pane {
                     }
                 })
                 .detach();
-                cx.new(|cx| ChatPane::new(session, root, window, cx))
+                let chat = cx.new(|cx| ChatPane::new(session, root, window, cx));
+                cx.subscribe(&chat, |_, _, event: &crate::markdown::OpenLink, cx| {
+                    cx.emit(event.clone())
+                })
+                .detach();
+                chat
             })
             .clone();
         self.content = PaneContent::Chat(chat);
@@ -126,6 +131,10 @@ impl Pane {
                 })
                 .detach();
                 cx.subscribe(&view, |_, _, event: &crate::file_view::VimEvent, cx| {
+                    cx.emit(event.clone())
+                })
+                .detach();
+                cx.subscribe(&view, |_, _, event: &crate::markdown::OpenLink, cx| {
                     cx.emit(event.clone())
                 })
                 .detach();
@@ -399,6 +408,7 @@ impl EventEmitter<PaneActivated> for Pane {}
 impl EventEmitter<crate::diff::ReviewToPi> for Pane {}
 impl EventEmitter<crate::file_view::Navigate> for Pane {}
 impl EventEmitter<crate::file_view::VimEvent> for Pane {}
+impl EventEmitter<crate::markdown::OpenLink> for Pane {}
 impl Focusable for Pane {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()

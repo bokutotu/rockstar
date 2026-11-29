@@ -110,8 +110,10 @@ impl FileView {
         cx.notify();
     }
 
-    pub(super) fn close_documentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_lsp_popup(window, cx);
+    pub(crate) fn close_documentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lsp_ui.documentation.is_some() {
+            self.close_lsp_popup(window, cx);
+        }
     }
 
     pub(super) fn documentation_key(
@@ -220,7 +222,7 @@ impl FileView {
                                     .overflow_y_scroll()
                                     .track_scroll(&panel.scroll)
                                     .p_6()
-                                    .child(panel.content.view()),
+                                    .child(panel.content.view(Some(self.link_handler(cx)))),
                             ),
                     ),
             )

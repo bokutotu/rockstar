@@ -1,13 +1,13 @@
 use std::path::Path;
 
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, Role,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window,
     base::TestSupportExt as _, component::ActiveTheme as _, div,
 };
 
-use crate::agent::Message;
+use crate::{agent::Message, markdown::OpenLink};
 
 use super::{
     composer::{Composer, ComposerView},
@@ -33,9 +33,14 @@ impl ChatPane {
     ) -> Self {
         // Live status changes must reach every pane without rebuilding its conversation.
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        let conversation = cx.new(|cx| ConversationView::new(&session, root, cx));
+        cx.subscribe(&conversation, |_, _, event: &OpenLink, cx| {
+            cx.emit(event.clone());
+        })
+        .detach();
         Self {
             focus: cx.focus_handle(),
-            conversation: cx.new(|cx| ConversationView::new(&session, root, cx)),
+            conversation,
             composer: cx
                 .new(|cx| ComposerView::new(session.clone(), root.to_path_buf(), window, cx)),
             session,
@@ -74,6 +79,8 @@ impl ChatPane {
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 }
+
+impl EventEmitter<OpenLink> for ChatPane {}
 
 impl Focusable for ChatPane {
     fn focus_handle(&self, _: &App) -> FocusHandle {

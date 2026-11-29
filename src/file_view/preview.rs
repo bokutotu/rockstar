@@ -147,7 +147,7 @@ impl FileView {
                     .overflow_y_scroll()
                     .track_scroll(&preview.scroll)
                     .p_6()
-                    .child(preview.content.view()),
+                    .child(preview.content.view(Some(self.link_handler(cx)))),
             )
             .child(
                 div().px_2().py_1().flex_shrink_0().text_xs()

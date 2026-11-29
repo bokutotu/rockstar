@@ -503,6 +503,12 @@ impl FileView {
                 } else {
                     normal_cursor(&self.buffer.read(cx).text, offset)
                 };
+                if let Some(preview) = &mut self.preview
+                    && preview.active
+                {
+                    preview.active = false;
+                    preview.content.set_visible(false, cx);
+                }
                 self.vim.cursor = offset;
                 self.vim.mode = Mode::Normal;
                 self.vim.pending.clear();

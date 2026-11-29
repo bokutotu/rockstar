@@ -1,10 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use gpui_kit::{
-    Context, Entity, InteractiveElement as _, IntoElement, Keystroke, ParentElement as _, Render,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, Keystroke,
+    ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px,
 };
 
-use crate::{agent::Message, mode::Mode};
+use crate::{agent::Message, markdown::{LinkHandler, OpenLink}, mode::Mode};
 
 use super::{
     message::ChatMessage,
@@ -166,6 +170,8 @@ impl ConversationView {
     }
 }
 
+impl EventEmitter<OpenLink> for ConversationView {}
+
 impl Render for ConversationView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(index) = self.pending_scroll.take() {
@@ -174,6 +180,10 @@ impl Render for ConversationView {
         let current = (*cx.global::<Mode>() == Mode::Normal)
             .then(|| self.current_message())
             .flatten();
+        let view = cx.entity().downgrade();
+        let on_link: LinkHandler = Arc::new(move |link, _, cx| {
+            let _ = view.update(cx, |_, cx| cx.emit(link));
+        });
         div()
             .id("conversation")
             .size_full()
@@ -192,7 +202,9 @@ impl Render for ConversationView {
                 self.messages
                     .iter()
                     .enumerate()
-                    .map(|(index, message)| message.view(index, current == Some(index), cx)),
+                    .map(|(index, message)| {
+                        message.view(index, current == Some(index), on_link.clone(), cx)
+                    }),
             )
             // A tail anchor lets following and navigation replace the same pending
             // scroll request, so a queued new-message scroll cannot override j/k.

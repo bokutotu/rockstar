@@ -196,6 +196,16 @@ impl Tab {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &pane,
+            window,
+            |this, pane, event: &crate::markdown::OpenLink, window, cx| {
+                if this.visible {
+                    this.open_link(pane.entity_id(), event, window, cx);
+                }
+            },
+        )
+        .detach();
         self.panes.push(pane.clone());
         pane
     }
@@ -563,6 +573,91 @@ impl Tab {
         cx: &mut Context<Self>,
     ) {
         self.open_file_at(pane_id, path, None, true, window, cx);
+    }
+
+    fn open_link(
+        &mut self,
+        source_pane: EntityId,
+        link: &crate::markdown::OpenLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) =
+            crate::markdown::resolve_workspace_link(&link.url, &link.base, &self.root)
+        else {
+            cx.open_url(&link.url);
+            return;
+        };
+        if let Some(file) = self
+            .panes
+            .iter()
+            .find(|pane| pane.entity_id() == source_pane)
+            .and_then(|pane| pane.read(cx).file())
+        {
+            file.update(cx, |file, cx| file.close_documentation(window, cx));
+        }
+        let target_pane = self.link_target_pane(source_pane, window, cx);
+        self.activate_pane(target_pane, cx);
+        cx.set_global(Mode::Normal);
+        let location = target
+            .position
+            .map(|position| (position, crate::lsp::language::Encoding::Utf32, false));
+        self.open_file_at(target_pane, target.path, location, true, window, cx);
+    }
+
+    fn link_target_pane(
+        &mut self,
+        source_pane: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> EntityId {
+        let is_chat = self
+            .panes
+            .iter()
+            .find(|pane| pane.entity_id() == source_pane)
+            .is_some_and(|pane| matches!(pane.read(cx).content, PaneContent::Chat(_)));
+        if !is_chat {
+            return source_pane;
+        }
+        if self.panes.len() == 1 {
+            self.activate_pane(source_pane, cx);
+            self.split(Placement::Right, window, cx);
+            return self.panes[self.active].entity_id();
+        }
+        let is_document_slot = |pane: &Entity<Pane>| {
+            matches!(
+                pane.read(cx).content,
+                PaneContent::File(_) | PaneContent::Plain | PaneContent::Media(_)
+            )
+        };
+        if let Some(prev) = self.previous_pane
+            && prev != source_pane
+            && self
+                .panes
+                .iter()
+                .find(|pane| pane.entity_id() == prev)
+                .is_some_and(is_document_slot)
+        {
+            return prev;
+        }
+        if let Some(pane) = self
+            .panes
+            .iter()
+            .find(|pane| pane.entity_id() != source_pane && is_document_slot(pane))
+        {
+            return pane.entity_id();
+        }
+        if let Some(prev) = self.previous_pane
+            && prev != source_pane
+            && self.panes.iter().any(|pane| pane.entity_id() == prev)
+        {
+            return prev;
+        }
+        self.panes
+            .iter()
+            .find(|pane| pane.entity_id() != source_pane)
+            .map(|pane| pane.entity_id())
+            .unwrap_or(source_pane)
     }
 
     fn open_file_at(

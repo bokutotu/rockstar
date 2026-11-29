@@ -60,7 +60,16 @@ pub(crate) struct FileView {
     preview: Option<preview::MarkdownPreview>,
 }
 
+impl gpui_kit::EventEmitter<crate::markdown::OpenLink> for FileView {}
+
 impl FileView {
+    pub(super) fn link_handler(&self, cx: &Context<Self>) -> crate::markdown::LinkHandler {
+        let view = cx.entity().downgrade();
+        std::sync::Arc::new(move |link, _, cx| {
+            let _ = view.update(cx, |_, cx| cx.emit(link));
+        })
+    }
+
     pub(crate) fn new(
         buffer: Entity<FileBuffer>,
         shared: Entity<VimSharedState>,

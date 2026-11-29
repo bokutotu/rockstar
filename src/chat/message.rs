@@ -4,7 +4,10 @@ use gpui_kit::{
     component::ActiveTheme as _, div, prelude::FluentBuilder as _, px, rgb, rgba,
 };
 
-use crate::{agent::Message, markdown::MarkdownContent};
+use crate::{
+    agent::Message,
+    markdown::{LinkHandler, MarkdownContent},
+};
 
 pub(super) enum ChatMessage {
     User(MarkdownContent),
@@ -39,7 +42,13 @@ impl ChatMessage {
         content.shutdown(cx);
     }
 
-    pub(super) fn view(&self, index: usize, current: bool, cx: &App) -> impl IntoElement + use<> {
+    pub(super) fn view(
+        &self,
+        index: usize,
+        current: bool,
+        on_link: LinkHandler,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let (label, color, markdown) = match self {
             Self::User(markdown) => ("You", rgb(0x2563eb), markdown),
             Self::Assistant(markdown) => ("Assistant", rgb(0x0f766e), markdown),
@@ -62,6 +71,6 @@ impl ChatMessage {
                     .text_color(color)
                     .child(label),
             )
-            .child(markdown.view())
+            .child(markdown.view(Some(on_link)))
     }
 }
