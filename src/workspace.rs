@@ -86,6 +86,7 @@ pub(crate) struct Tab {
     tree: Option<Entity<FileTree>>,
     tree_visible: bool,
     pending: crate::keymap::PendingKeys,
+    pending_close: Option<gpui_kit::Subscription>,
     previous_pane: Option<EntityId>,
 }
 
@@ -183,6 +184,7 @@ impl Tab {
             tree: None,
             tree_visible: false,
             pending: crate::keymap::PendingKeys::default(),
+            pending_close: None,
             previous_pane: None,
         };
         let pane = workspace.add_pane(window, cx);
@@ -306,10 +308,27 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        let id = self.panes[self.active].entity_id();
+        self.close_pane_by_id(id, window, cx)
+    }
+
+    fn close_pane_by_id(
+        &mut self,
+        pane_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
         if self.panes.len() == 1 {
             anyhow::bail!("Cannot close the last pane.");
         }
-        let pane = self.panes.remove(self.active);
+        let Some(index) = self
+            .panes
+            .iter()
+            .position(|pane| pane.entity_id() == pane_id)
+        else {
+            return Ok(());
+        };
+        let pane = self.panes.remove(index);
         let closed_axis = self
             .dock
             .read(cx)
@@ -327,6 +346,9 @@ impl Tab {
                 parent_axis
             });
         pane.update(cx, |pane, cx| pane.set_content_visible(false, cx));
+        if index < self.active {
+            self.active -= 1;
+        }
         self.active = self.active.min(self.panes.len() - 1);
         self.dock
             .update(cx, |dock, cx| dock.remove_panel(pane, window, cx));
@@ -880,6 +902,107 @@ impl Tab {
         };
         file.update(cx, |file, cx| file.save(window, cx));
         Ok(())
+    }
+
+    pub(crate) fn save_and_close_active(
+        &mut self,
+        only_if_dirty: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let pane_id = self.panes[self.active].entity_id();
+        let Some(file) = self.panes[self.active].read(cx).file() else {
+            anyhow::bail!("This pane has no file to save.");
+        };
+        let buffer = file.read(cx).buffer.clone();
+        if only_if_dirty && !buffer.read(cx).dirty() {
+            return self.close_pane_by_id(pane_id, window, cx);
+        }
+        let buffer_id = buffer.entity_id();
+        self.pending_close = Some(cx.subscribe_in(
+            &buffer,
+            window,
+            move |this, buffer, event: &crate::file_buffer::BufferEvent, window, cx| match event {
+                crate::file_buffer::BufferEvent::Saved(_) => {
+                    this.pending_close = None;
+                    let still_showing = this
+                        .panes
+                        .iter()
+                        .find(|p| p.entity_id() == pane_id)
+                        .and_then(|p| p.read(cx).item_id(cx))
+                        == Some(buffer_id);
+                    if still_showing
+                        && !buffer.read(cx).dirty()
+                        && let Err(error) = this.close_pane_by_id(pane_id, window, cx)
+                    {
+                        window.push_notification(Notification::error(error.to_string()), cx);
+                    }
+                }
+                crate::file_buffer::BufferEvent::SaveFailed => {
+                    this.pending_close = None;
+                }
+                crate::file_buffer::BufferEvent::TextChanged(_) => {}
+            },
+        ));
+        file.update(cx, |file, cx| file.save(window, cx));
+        Ok(())
+    }
+
+    pub(crate) fn jump_active_line(
+        &mut self,
+        line_1based: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let Some(file) = self.panes[self.active].read(cx).file() else {
+            anyhow::bail!("This pane has no file to jump in.");
+        };
+        file.update(cx, |file, cx| {
+            file.remember_jump(cx);
+            let max_line = {
+                let text = &file.buffer.read(cx).text;
+                let trimmed = text.strip_suffix('\n').unwrap_or(text);
+                trimmed.bytes().filter(|&b| b == b'\n').count()
+            };
+            let target = line_1based.saturating_sub(1).min(max_line);
+            file.jump_to(
+                lsp_types::Position::new(target as u32, 0),
+                crate::lsp::language::Encoding::Utf8,
+                true,
+                true,
+                window,
+                cx,
+            );
+        });
+        Ok(())
+    }
+
+    pub(crate) fn clear_active_search_highlights(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        if let Some(file) = self.panes[self.active].read(cx).file() {
+            file.update(cx, |file, cx| {
+                file.clear_search_highlights();
+                cx.notify();
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn split_duplicate(
+        &mut self,
+        vertical: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.vim_workspace_command(
+            if vertical { "ctrl-wv" } else { "ctrl-ws" },
+            1,
+            false,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn open_finder(&self, window: &mut Window, cx: &mut Context<Self>) {

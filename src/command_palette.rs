@@ -360,7 +360,7 @@ impl CommandPaletteView {
                 tab.update(cx, |workspace, cx| workspace.new_chat(window, cx));
                 Ok(())
             }
-            "close" | "q" => {
+            "close" | "q" | "q!" => {
                 tab.update(cx, |workspace, cx| workspace.close_active_pane(window, cx))
             }
             "bw" => tab.update(cx, |workspace, cx| {
@@ -370,11 +370,34 @@ impl CommandPaletteView {
                 workspace.wipe_active_item(WipeMode::Force, window, cx)
             }),
             "w" | "write" => tab.update(cx, |workspace, cx| workspace.save_active(window, cx)),
+            "wq" | "wq!" => tab.update(cx, |workspace, cx| {
+                workspace.save_and_close_active(false, window, cx)
+            }),
+            "x" | "xit" => tab.update(cx, |workspace, cx| {
+                workspace.save_and_close_active(true, window, cx)
+            }),
+            "noh" | "nohlsearch" => {
+                tab.update(cx, |workspace, cx| workspace.clear_active_search_highlights(cx))
+            }
+            "sp" | "split" => {
+                tab.update(cx, |workspace, cx| workspace.split_duplicate(false, window, cx));
+                Ok(())
+            }
+            "vs" | "vsplit" => {
+                tab.update(cx, |workspace, cx| workspace.split_duplicate(true, window, cx));
+                Ok(())
+            }
             "quit" | "qa" => {
                 if workspace.update(cx, |workspace, cx| workspace.request_close(window, cx)) {
                     window.remove_window();
                 }
                 return;
+            }
+            raw if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
+                let line = raw.parse::<usize>().unwrap_or(usize::MAX);
+                tab.update(cx, |workspace, cx| {
+                    workspace.jump_active_line(line, window, cx)
+                })
             }
             _ => {
                 window.push_notification(

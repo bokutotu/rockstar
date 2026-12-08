@@ -1,10 +1,11 @@
 use super::*;
-use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) struct BlockInsert {
     pub first_row: usize,
     pub rows: usize,
     pub column: usize,
+    pub eol: bool,
+    pub pad_short: bool,
 }
 pub(super) struct InsertSession {
     pub count: usize,
@@ -126,10 +127,17 @@ impl FileView {
             cx,
         );
     }
-    pub(super) fn record_committed_text(&mut self, text: &str) {
+    pub(super) fn record_committed_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(change) = &mut self.change {
             change.input.push(ReplayInput::Text(text.to_owned()));
         }
+        self.shared.update(cx, |shared, _| {
+            if !shared.macros.running
+                && let Some((_, keys)) = &mut shared.macros.recording
+            {
+                keys.push(ReplayInput::Text(text.to_owned()));
+            }
+        });
     }
     pub(super) fn read_register(
         &self,
@@ -207,6 +215,7 @@ impl FileView {
         let text = &self.buffer.read(cx).text;
         let value = capture_target(text, target, self.indent);
         let large = target.kind == SelectionKind::Line
+            || target.ranges.len() > 1
             || target.ranges.iter().any(|r| text[r.clone()].contains('\n'));
         if matches!(register, Some('+' | '*')) {
             let metadata = match &value {
@@ -302,6 +311,8 @@ impl FileView {
                     first_row: row(&text, target.ranges[0].start),
                     rows: target.ranges.len(),
                     column,
+                    eol: false,
+                    pad_short: false,
                 })
             } else {
                 None
@@ -369,6 +380,7 @@ impl FileView {
         let block = if self.vim.mode == Mode::VisualBlock && matches!(placement, "I" | "A") {
             let target = visual_target(&text, &self.vim, self.indent);
             let cols = target.block_columns.unwrap();
+            let eol = placement == "A" && self.vim.block_eol;
             Some(BlockInsert {
                 first_row: row(&text, target.ranges[0].start),
                 rows: target.ranges.len(),
@@ -377,6 +389,8 @@ impl FileView {
                 } else {
                     cols.end
                 },
+                eol,
+                pad_short: placement == "A" && !eol,
             })
         } else {
             None
@@ -398,33 +412,37 @@ impl FileView {
         let mut setup_undo = None;
         if let Some(block) = &block {
             let s = line_at(&text, block.first_row);
-            let pos = at_column(&text, s, block.column, self.indent);
-            let col = display_column(&text, pos, self.indent);
-            self.vim.cursor = pos;
-            if col < block.column {
-                let width = if pos < end(&text, s) {
-                    cell_width(&text[pos..next(&text, pos)], col, self.indent)
-                } else {
-                    block.column - col
-                };
-                let to = if pos < end(&text, s) {
-                    next(&text, pos)
-                } else {
-                    pos
-                };
-                setup_undo = Some(EditTransaction::replace(
-                    pos..pos + width,
-                    text[pos..to].into(),
-                    pos + block.column - col,
-                    pos,
-                ));
-                self.replace(
-                    pos..to,
-                    &" ".repeat(width),
-                    pos + block.column - col,
-                    window,
-                    cx,
-                );
+            if block.eol {
+                self.vim.cursor = end(&text, s);
+            } else {
+                let pos = at_column(&text, s, block.column, self.indent);
+                let col = display_column(&text, pos, self.indent);
+                self.vim.cursor = pos;
+                if col < block.column {
+                    let width = if pos < end(&text, s) {
+                        cell_width(&text[pos..next(&text, pos)], col, self.indent)
+                    } else {
+                        block.column - col
+                    };
+                    let to = if pos < end(&text, s) {
+                        next(&text, pos)
+                    } else {
+                        pos
+                    };
+                    setup_undo = Some(EditTransaction::replace(
+                        pos..pos + width,
+                        text[pos..to].into(),
+                        pos + block.column - col,
+                        pos,
+                    ));
+                    self.replace(
+                        pos..to,
+                        &" ".repeat(width),
+                        pos + block.column - col,
+                        window,
+                        cx,
+                    );
+                }
             }
         } else if matches!(placement, "o" | "O") {
             let indent = &text[start(&text, at)..first_nonblank(&text, at)];
@@ -487,28 +505,22 @@ impl FileView {
                     block.rows > 1 && !inserted.contains('\n') && !inserted.is_empty()
                 }) {
                     let text = self.buffer.read(cx).text.clone();
-                    let pos = line_at(&text, block.first_row + 1);
-                    let rows = vec![inserted.clone(); block.rows - 1];
-                    let width = inserted.graphemes(true).fold(0, |col, g| {
-                        col + cell_width(g, block.column + col, self.indent)
-                    });
-                    let paste = plan_block_paste(
+                    let edits = plan_block_replicate(
                         &text,
-                        pos,
-                        &rows,
-                        width,
+                        block.first_row,
+                        block.rows,
                         block.column,
-                        false,
-                        1,
+                        block.eol,
+                        block.pad_short,
+                        &inserted,
                         self.indent,
                     );
-                    if let Some(new) = paste.apply(&text) {
-                        let transaction = EditTransaction::replace(
-                            0..text.len(),
-                            new,
-                            self.vim.cursor,
-                            self.vim.cursor,
-                        );
+                    if !edits.is_empty() {
+                        let transaction = EditTransaction {
+                            edits,
+                            cursor_before: self.vim.cursor,
+                            cursor_after: self.vim.cursor,
+                        };
                         self.commit_transaction(transaction, window, cx);
                     }
                 }

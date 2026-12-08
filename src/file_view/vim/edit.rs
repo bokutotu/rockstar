@@ -98,6 +98,85 @@ fn block_parts(line: &str, columns: &Range<usize>, tab: usize) -> (String, Strin
     (prefix, selected, suffix)
 }
 
+pub(crate) fn plan_block_replace(
+    text: &str,
+    target: &ResolvedTarget,
+    ch: char,
+    tab: usize,
+) -> Vec<TextEdit> {
+    let Some(cols) = target.block_columns.as_ref() else {
+        return Vec::new();
+    };
+    let mut edits = Vec::new();
+    let ch_str = ch.to_string();
+    let ch_width = if ch == '\t' { 1 } else { ch_str.width().max(1) };
+    for range in &target.ranges {
+        let s = start(text, range.start);
+        let e = end(text, range.start);
+        let line = &text[s..e];
+        let (prefix, selected, suffix) = block_parts(line, cols, tab);
+        let width = selected.width();
+        if width == 0 {
+            continue;
+        }
+        let replacement = if ch == '\n' {
+            format!("{prefix}\n{suffix}")
+        } else {
+            let count = (width / ch_width).max(1);
+            let mut filled = ch_str.repeat(count);
+            let rem = width.saturating_sub(count * ch_width);
+            if rem > 0 {
+                filled.push_str(&" ".repeat(rem));
+            }
+            format!("{prefix}{filled}{suffix}")
+        };
+        edits.push(TextEdit {
+            range: s..e,
+            replacement,
+        });
+    }
+    edits
+}
+
+pub(crate) fn plan_block_replicate(
+    text: &str,
+    first_row: usize,
+    rows: usize,
+    column: usize,
+    eol: bool,
+    pad_short: bool,
+    inserted: &str,
+    tab: usize,
+) -> Vec<TextEdit> {
+    let mut edits = Vec::new();
+    for offset in 1..rows {
+        let row_idx = first_row + offset;
+        let s = line_at(text, row_idx);
+        if row(text, s) != row_idx {
+            break;
+        }
+        let e = end(text, s);
+        if eol {
+            edits.push(TextEdit {
+                range: e..e,
+                replacement: inserted.to_owned(),
+            });
+        } else {
+            let line = &text[s..e];
+            let line_width = display_column(text, e, tab);
+            if !pad_short && line_width < column {
+                continue;
+            }
+            let (prefix, suffix) = split_cells(line, column, tab, pad_short);
+            edits.push(TextEdit {
+                range: s..e,
+                replacement: format!("{prefix}{inserted}{suffix}"),
+            });
+        }
+    }
+    edits
+}
+
 pub(crate) fn capture_target(text: &str, target: &ResolvedTarget, tab: usize) -> RegisterValue {
     match target.kind {
         SelectionKind::Character => {

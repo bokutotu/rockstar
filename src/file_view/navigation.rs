@@ -74,6 +74,7 @@ impl FileView {
         linewise: bool,
         jump: bool,
         operator: Option<Operator>,
+        forced: Option<SelectionKind>,
         cx: &mut Context<Self>,
     ) -> Option<ResolvedTarget> {
         let Some(mut location) = self.mark_location(name, cx) else {
@@ -107,7 +108,7 @@ impl FileView {
             linewise,
             false,
             operator,
-            None,
+            forced,
             self.indent,
         ))
     }
@@ -245,6 +246,10 @@ impl FileView {
         };
         let text = self.buffer.read(cx).text.clone();
         let from = start(&text, from);
+        if row(&text, from) != row(&text, self.vim.cursor) {
+            self.command_error = Some("No line to restore".into());
+            return;
+        }
         let to = end(&text, from);
         let previous = text[from..to].to_string();
         self.replace(from..to, &saved, from, window, cx);

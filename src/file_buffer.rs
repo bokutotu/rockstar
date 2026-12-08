@@ -14,6 +14,7 @@ use gpui_kit::{Context, Entity, EntityId, EventEmitter};
 
 pub(crate) enum BufferEvent {
     Saved(String),
+    SaveFailed,
     TextChanged(TextChange),
 }
 
@@ -173,6 +174,13 @@ impl FileBuffer {
 
     pub(crate) fn saved_text(&self) -> String {
         self.saved_text.clone()
+    }
+
+    pub(crate) fn fail_save(&mut self, cx: &mut Context<Self>) {
+        self.saving = false;
+        self.disk_epoch += 1;
+        cx.emit(BufferEvent::SaveFailed);
+        cx.notify();
     }
 
     pub(crate) fn finish_save(&mut self, written: String, cx: &mut Context<Self>) {

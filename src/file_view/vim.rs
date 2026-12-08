@@ -27,6 +27,7 @@ pub(crate) struct VisualSelection {
     pub anchor: usize,
     pub cursor: usize,
     pub columns: (usize, usize),
+    pub eol: bool,
 }
 
 #[derive(Clone)]
@@ -37,6 +38,7 @@ pub(crate) struct VimViewState {
     pub anchor: usize,
     pub column: Option<usize>,
     pub block_columns: (usize, usize),
+    pub block_eol: bool,
     pub last_visual: Option<VisualSelection>,
 }
 impl Default for VimViewState {
@@ -48,6 +50,7 @@ impl Default for VimViewState {
             anchor: 0,
             column: None,
             block_columns: (0, 0),
+            block_eol: false,
             last_visual: None,
         }
     }
@@ -175,22 +178,23 @@ pub(crate) enum Operator {
     Fold,
 }
 impl Operator {
-    fn key(self) -> &'static str {
+    fn linewise_key(self) -> Option<&'static str> {
         match self {
-            Self::Delete => "d",
-            Self::Change => "c",
-            Self::Yank => "y",
-            Self::Indent => ">",
-            Self::Outdent => "<",
-            Self::Lower => "u",
-            Self::Upper => "U",
-            Self::Swap => "~",
-            Self::Rot13 => "?",
-            Self::Reindent => "=",
-            Self::Format => "q",
-            Self::FormatKeep => "w",
-            Self::Comment => "c",
-            Self::Fold => "f",
+            Self::Delete => Some("d"),
+            Self::Change => Some("c"),
+            Self::Yank => Some("y"),
+            Self::Indent => Some(">"),
+            Self::Outdent => Some("<"),
+            Self::Lower => Some("u"),
+            Self::Upper => Some("U"),
+            Self::Swap => Some("~"),
+            Self::Rot13 => Some("?"),
+            Self::Reindent => Some("="),
+            Self::Format => Some("q"),
+            Self::FormatKeep => Some("w"),
+            Self::Comment => Some("c"),
+            // `zff{c}` folds to char `{c}`; linewise fold is `zF`.
+            Self::Fold => None,
         }
     }
 }
@@ -372,7 +376,8 @@ impl PendingCommand {
             None
         }
     }
-    pub fn feed(&mut self, key: &str, visual: bool) -> Option<ParsedCommand> {
+    pub fn feed(&mut self, key: &str, mode: Mode) -> Option<ParsedCommand> {
+        let visual = mode.is_visual();
         let waiting = std::mem::take(&mut self.awaiting);
         match waiting {
             Awaiting::Mark {
@@ -380,6 +385,12 @@ impl PendingCommand {
                 linewise,
                 jump,
             } => {
+                // Consume the mark name before cancelling an invalid `dma` chord
+                // so `a` does not leak into Normal mode.
+                if self.operator.is_some() && set {
+                    self.clear();
+                    return None;
+                }
                 if let Some(name) = single_char(key) {
                     return if set {
                         self.finish(Action::SetMark(name))
@@ -436,7 +447,12 @@ impl PendingCommand {
                 return None;
             }
             Awaiting::Replace => {
-                if let Some(c) = single_char(key).or_else(|| (key == "enter").then_some('\n')) {
+                let ch = single_char(key).or_else(|| match key {
+                    "enter" => Some('\n'),
+                    "tab" => Some('\t'),
+                    _ => None,
+                });
+                if let Some(c) = ch {
                     return self.finish(Action::Replace(c));
                 }
                 self.clear();
@@ -444,6 +460,7 @@ impl PendingCommand {
             }
             Awaiting::Prefix(prefix) => {
                 if prefix == "ctrl-w"
+                    && self.operator.is_none()
                     && let Some(digit) = single_char(key).and_then(|c| c.to_digit(10))
                 {
                     self.count = Some(
@@ -457,14 +474,44 @@ impl PendingCommand {
                     return None;
                 }
                 let joined = format!("{prefix}{key}");
-                if self.operator.is_some()
-                    && matches!(
-                        joined.as_str(),
-                        "gI" | "gR" | "gJ" | "gp" | "gP" | "gv" | " w"
-                    )
-                {
-                    self.clear();
-                    return None;
+                // Operator-pending only accepts motions, searches, marks, or
+                // the same operator's linewise double; any non-motion cancels.
+                if self.operator.is_some() {
+                    return match joined.as_str() {
+                        "g'" | "g`" => {
+                            self.awaiting = Awaiting::Mark {
+                                set: false,
+                                linewise: key == "'",
+                                jump: false,
+                            };
+                            None
+                        }
+                        "g*" | "g#" => self.target(Target::WordSearch {
+                            forward: key == "*",
+                            whole: false,
+                        }),
+                        "gn" | "gN" => self.target(Target::Search {
+                            spec: None,
+                            reverse: key == "N",
+                            select: true,
+                        }),
+                        "gg" | "ge" | "gE" | "g_" | "g0" | "g^" | "g$" | "gj" | "gk" | "gm"
+                        | "gM" | "go" | "[[" | "]]" | "[]" | "][" | "[(" | "])" | "[{" | "]}"
+                        | "[m" | "]m" | "[M" | "]M" | "[/" | "]/" | "[*" | "]*" | "[#" | "]#" => {
+                            self.target(Target::Motion(Motion::Key(joined)))
+                        }
+                        "gu" => self.operator(Operator::Lower, visual),
+                        "gU" => self.operator(Operator::Upper, visual),
+                        "g~" => self.operator(Operator::Swap, visual),
+                        "g?" => self.operator(Operator::Rot13, visual),
+                        "gq" => self.operator(Operator::Format, visual),
+                        "gw" => self.operator(Operator::FormatKeep, visual),
+                        "gc" => self.operator(Operator::Comment, visual),
+                        _ => {
+                            self.clear();
+                            None
+                        }
+                    };
                 }
                 match joined.as_str() {
                     "g'" | "g`" => {
@@ -558,7 +605,10 @@ impl PendingCommand {
                 return None;
             }
         }
-        if self.operator.is_some_and(|op| key == op.key()) {
+        if self
+            .operator
+            .is_some_and(|op| op.linewise_key() == Some(key))
+        {
             return self.target(Target::Lines);
         }
         match key {
@@ -634,8 +684,12 @@ impl PendingCommand {
             }
             "i" | "insert" => self.finish(Action::Insert("i")),
             "a" => self.finish(Action::Insert("a")),
-            "I" => self.finish(Action::Insert("I")),
-            "A" => self.finish(Action::Insert("A")),
+            "I" if !visual || mode == Mode::VisualBlock => self.finish(Action::Insert("I")),
+            "A" if !visual || mode == Mode::VisualBlock => self.finish(Action::Insert("A")),
+            "I" | "A" => {
+                self.clear();
+                None
+            }
             "R" if !visual => self.finish(Action::Insert("R")),
             "o" | "O" if visual => self.finish(Action::ExchangeEnds(key == "O")),
             "o" => self.finish(Action::Insert("o")),

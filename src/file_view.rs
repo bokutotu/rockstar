@@ -276,6 +276,7 @@ impl FileView {
                 anchor: self.vim.anchor,
                 cursor: self.vim.cursor,
                 columns: self.vim.block_columns,
+                eol: self.vim.block_eol,
             });
         }
     }
@@ -350,11 +351,7 @@ impl FileView {
             let _ = cx.update(|window, cx| match result {
                 Ok(()) => buffer.update(cx, |buffer, cx| buffer.finish_save(contents, cx)),
                 Err(error) => {
-                    buffer.update(cx, |buffer, cx| {
-                        buffer.saving = false;
-                        buffer.disk_epoch += 1;
-                        cx.notify();
-                    });
+                    buffer.update(cx, |buffer, cx| buffer.fail_save(cx));
                     window.push_notification(
                         Notification::error(format!("{error:#}")),
                         cx,

@@ -81,6 +81,7 @@ impl FileView {
                         column(text, b).saturating_sub(column(text, a)) + 1
                     },
                     end_column: column(text, b),
+                    eol: target.kind == SelectionKind::Block && self.vim.block_eol,
                 }
             });
             self.change = Some(RepeatableChange {
@@ -308,6 +309,7 @@ impl FileView {
             self.vim.cursor = normal_cursor(text, to);
             let col = display_column(text, at, self.indent);
             self.vim.block_columns = (col, col + shape.columns - 1);
+            self.vim.block_eol = shape.eol;
             self.set_mode(
                 match shape.kind {
                     SelectionKind::Character => Mode::Visual,
@@ -317,12 +319,30 @@ impl FileView {
                 cx,
             );
         }
-        if !change.input.is_empty() {
-            self.queue_replay(change.input, 1, window, cx);
-            self.shared
-                .update(cx, |shared, _| shared.macros.running = true);
+        // Execute `.` synchronously so rapid `..` never drops input, and only
+        // apply recorded insert payload if the command actually entered Insert.
+        let was_running = self.shared.read(cx).macros.running;
+        if !was_running {
+            self.shared.update(cx, |shared, _| {
+                shared.macros.generation += 1;
+                shared.macros.running = true;
+            });
         }
         self.execute(change.command, window, cx);
+        if !change.input.is_empty() && self.vim.mode.is_insert() {
+            for input in change.input {
+                if !self.vim.mode.is_insert() {
+                    break;
+                }
+                self.replay_input(input, false, window, cx);
+            }
+        }
+        if !was_running {
+            self.shared.update(cx, |shared, _| {
+                shared.macros.running = false;
+                shared.macros.generation += 1;
+            });
+        }
     }
     pub(crate) fn accepts_replay(&self, window: &Window, cx: &App) -> bool {
         match *cx.global::<Mode>() {
@@ -424,17 +444,8 @@ impl FileView {
                             );
                             self.select(cx);
                         }
-                        "enter" => {
-                            let indent = &text[start(&text, at)..first_nonblank(&text, at)];
-                            self.type_text(&format!("\n{indent}"), window, cx);
-                        }
-                        "tab" => self.type_text(
-                            &" ".repeat(
-                                self.indent - display_column(&text, at, self.indent) % self.indent,
-                            ),
-                            window,
-                            cx,
-                        ),
+                        "enter" => self.type_text("\n", window, cx),
+                        "tab" => self.type_text(&" ".repeat(self.indent.max(1)), window, cx),
                         "space" => self.type_text(" ", window, cx),
                         _ if name.chars().count() == 1 => self.type_text(&name, window, cx),
                         _ => self.vim_error(format!("Cannot replay {name}"), window, cx),

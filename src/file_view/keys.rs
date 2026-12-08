@@ -102,7 +102,7 @@ impl FileView {
         } else {
             text_key(key)
         };
-        let Some(command) = self.vim.pending.feed(k, self.vim.mode.is_visual()) else {
+        let Some(command) = self.vim.pending.feed(k, self.vim.mode) else {
             if self.vim.pending.is_empty() && self.shared.read(cx).macros.running {
                 self.vim_error(format!("Invalid command: {k}"), window, cx);
             }
@@ -492,7 +492,14 @@ impl FileView {
             jump,
         } = target
         {
-            return self.resolve_mark_target(*name, *linewise, *jump, operator, cx);
+            return self.resolve_mark_target(
+                *name,
+                *linewise,
+                *jump,
+                operator,
+                command.forced,
+                cx,
+            );
         }
         if let Target::Motion(Motion::Key(key)) = target {
             if matches!(key.as_str(), "j" | "k" | "up" | "down" | "gj" | "gk") {
@@ -519,7 +526,11 @@ impl FileView {
                 .update(cx, |shared, _| shared.last_find = Some(*find));
         }
         if self.vim.mode == Mode::VisualBlock {
-            self.vim.column = Some(self.vim.block_columns.1);
+            self.vim.column = Some(if self.vim.block_eol {
+                usize::MAX
+            } else {
+                self.vim.block_columns.1
+            });
         }
         resolve_target(
             &self.buffer.read(cx).text,
@@ -552,16 +563,36 @@ impl FileView {
                 return;
             };
             let last = target.ranges.last().unwrap();
-            self.vim.anchor = first.start;
-            self.vim.cursor = if last.is_empty() {
+            let reverse = matches!(
+                source,
+                Target::Search {
+                    reverse: true,
+                    select: true,
+                    ..
+                }
+            );
+            let preserve_anchor = matches!(source, Target::Search { select: true, .. })
+                && self.vim.mode.is_visual();
+            let match_end = if last.is_empty() {
                 last.end
             } else {
                 prev(text, last.end)
             };
-            if target.kind == SelectionKind::Line {
-                self.set_mode(Mode::VisualLine, cx);
+            if preserve_anchor {
+                self.vim.cursor = if reverse { first.start } else { match_end };
             } else {
-                self.set_mode(Mode::Visual, cx);
+                if reverse {
+                    self.vim.anchor = match_end;
+                    self.vim.cursor = first.start;
+                } else {
+                    self.vim.anchor = first.start;
+                    self.vim.cursor = match_end;
+                }
+                if target.kind == SelectionKind::Line {
+                    self.set_mode(Mode::VisualLine, cx);
+                } else {
+                    self.set_mode(Mode::Visual, cx);
+                }
             }
             self.vim.column = None;
         } else {
@@ -573,6 +604,7 @@ impl FileView {
                 self.vim.column = if line_end { Some(usize::MAX) } else { None };
             }
             if self.vim.mode == Mode::VisualBlock && !vertical {
+                self.vim.block_eol = line_end;
                 self.vim.block_columns.1 = display_column(text, target.destination, self.indent);
             }
             self.vim.cursor = target.destination;
@@ -644,6 +676,7 @@ impl FileView {
                         )
                     };
                     self.vim.block_columns = (a_col, c_col);
+                    self.vim.block_eol = false;
                     self.set_mode(mode, cx);
                 }
                 self.select(cx);
@@ -651,6 +684,7 @@ impl FileView {
             Action::ExchangeEnds(horizontal) => {
                 let text = self.buffer.read(cx).text.clone();
                 if self.vim.mode == Mode::VisualBlock {
+                    self.vim.block_eol = false;
                     std::mem::swap(&mut self.vim.block_columns.0, &mut self.vim.block_columns.1);
                     if horizontal {
                         self.vim.anchor = at_column(
@@ -682,6 +716,7 @@ impl FileView {
                         self.vim.cursor = normal_cursor(text, selection.cursor);
                     }
                     self.vim.block_columns = selection.columns;
+                    self.vim.block_eol = selection.eol;
                     self.set_mode(
                         match selection.kind {
                             SelectionKind::Character => Mode::Visual,
@@ -707,31 +742,35 @@ impl FileView {
                     }
                     ResolvedTarget::character(at..to)
                 };
-                let edits = target
-                    .ranges
-                    .iter()
-                    .map(|range| {
-                        let replacement = if c == '\n' {
-                            "\n".into()
-                        } else {
-                            let mut s = String::new();
-                            let mut i = range.start;
-                            while i < range.end {
-                                if text[i..].starts_with('\n') {
-                                    s.push('\n');
-                                } else {
-                                    s.push(c);
+                let edits = if self.vim.mode == Mode::VisualBlock {
+                    plan_block_replace(&text, &target, c, self.indent)
+                } else {
+                    target
+                        .ranges
+                        .iter()
+                        .map(|range| {
+                            let replacement = if c == '\n' {
+                                "\n".into()
+                            } else {
+                                let mut s = String::new();
+                                let mut i = range.start;
+                                while i < range.end {
+                                    if text[i..].starts_with('\n') {
+                                        s.push('\n');
+                                    } else {
+                                        s.push(c);
+                                    }
+                                    i = next(&text, i);
                                 }
-                                i = next(&text, i);
+                                s
+                            };
+                            TextEdit {
+                                range: range.clone(),
+                                replacement,
                             }
-                            s
-                        };
-                        TextEdit {
-                            range: range.clone(),
-                            replacement,
-                        }
-                    })
-                    .collect();
+                        })
+                        .collect()
+                };
                 let cursor = if c == '\n' {
                     target.ranges[0].start + 1
                 } else if self.vim.mode.is_visual() {
@@ -771,7 +810,18 @@ impl FileView {
                 self.operate(Operator::Delete, target, command.register, 1, window, cx);
             }
             Action::LineEnd(op) => {
-                let target = if self.vim.mode.is_visual() {
+                let target = if self.vim.mode == Mode::VisualBlock {
+                    let text = &self.buffer.read(cx).text;
+                    let left = self.vim.block_columns.0.min(self.vim.block_columns.1);
+                    Some(block_target_with_eol(
+                        text,
+                        self.vim.anchor,
+                        at,
+                        (left, left),
+                        true,
+                        self.indent,
+                    ))
+                } else if self.vim.mode.is_visual() {
                     let text = &self.buffer.read(cx).text;
                     Some(ResolvedTarget::line(line_range(text, self.vim.anchor, at)))
                 } else {

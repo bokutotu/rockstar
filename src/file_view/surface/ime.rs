@@ -78,7 +78,7 @@ impl EntityInputHandler for FileView {
             cx.notify();
             return;
         }
-        self.record_committed_text(text);
+        self.record_committed_text(text, cx);
         self.type_text(text, window, cx);
         self.maybe_trigger_completion(text, window, cx);
     }
@@ -89,7 +89,7 @@ impl EntityInputHandler for FileView {
         }
         if let Some(text) = item.text() {
             let text = text.replace("\r\n", "\n");
-            self.record_committed_text(&text);
+            self.record_committed_text(&text, cx);
             self.type_text(&text, window, cx);
         }
     }

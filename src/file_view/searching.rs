@@ -43,7 +43,7 @@ impl FileView {
         self.search.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
-    pub(super) fn clear_search_highlights(&mut self) {
+    pub(crate) fn clear_search_highlights(&mut self) {
         self.surface.search_ranges.clear();
         if let Some(cache) = &mut self.search_cache {
             cache.highlighted = false;
@@ -244,12 +244,13 @@ impl FileView {
                 let spec = {
                     let text = &self.buffer.read(cx).text;
                     let mut a = at;
-                    while a < end(text, at)
+                    let line_end = end(text, at);
+                    while a < line_end
                         && text[a..].chars().next().is_some_and(char::is_whitespace)
                     {
                         a = next(text, a);
                     }
-                    anyhow::ensure!(a < text.len(), "No word under cursor");
+                    anyhow::ensure!(a < line_end, "No word under cursor");
                     let keyword = |c: char| c.is_alphanumeric() || c == '_';
                     let word = keyword(text[a..].chars().next().unwrap());
                     let same = |c: char| !c.is_whitespace() && keyword(c) == word;
@@ -295,13 +296,25 @@ impl FileView {
         let range = {
             let cache = self.search_cache.as_ref().unwrap();
             let text = &self.buffer.read(cx).text;
+            let forward = if select {
+                !reverse
+            } else {
+                spec.forward != reverse
+            };
+            let include = if select && self.vim.mode.is_visual() {
+                // In Visual mode, `gn`/`gN` advances past the match already
+                // covered at the active end rather than re-selecting it.
+                false
+            } else {
+                select
+            };
             choose_match_ordered(
                 text,
                 &cache.ranges,
                 at,
-                spec.forward != reverse,
+                forward,
                 command.count,
-                select,
+                include,
                 cache.sorted_disjoint,
             )
             .ok_or_else(|| anyhow::anyhow!("Pattern not found: {}", spec.pattern))?

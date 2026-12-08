@@ -32,6 +32,7 @@ pub(crate) struct VisualShape {
     pub rows: usize,
     pub columns: usize,
     pub end_column: usize,
+    pub eol: bool,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct RepeatableChange {

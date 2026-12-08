@@ -199,16 +199,23 @@ fn match_percent(text: &str, at: usize) -> Option<usize> {
 }
 fn char_find(text: &str, at: usize, find: CharFind, count: usize, repeat: bool) -> Option<usize> {
     let mut from = at;
-    // Repeating 't' must get past the match immediately beside the cursor.
+    // Repeating 't'/'T' advances past an adjacent match in the search direction
+    // without skipping a valid adjacent match when `,` reverses direction.
     if repeat && find.till {
-        if (find.forward && from >= end(text, at)) || (!find.forward && from <= start(text, at)) {
-            return None;
-        }
-        from = if find.forward {
-            next(text, from)
+        let adjacent_matches = if find.forward {
+            let nxt = next(text, from);
+            nxt < end(text, at) && text[nxt..].chars().next() == Some(find.character)
         } else {
-            prev(text, from)
+            from > start(text, at)
+                && text[prev(text, from)..].chars().next() == Some(find.character)
         };
+        if adjacent_matches {
+            from = if find.forward {
+                next(text, from)
+            } else {
+                prev(text, from)
+            };
+        }
     }
     let found = if find.forward {
         text[next(text, from).min(end(text, at))..end(text, at)]
@@ -238,7 +245,14 @@ fn char_find(text: &str, at: usize, find: CharFind, count: usize, repeat: bool) 
 pub(crate) fn visual_target(text: &str, view: &VimViewState, tab: usize) -> ResolvedTarget {
     match view.mode {
         Mode::VisualLine => ResolvedTarget::line(line_range(text, view.anchor, view.cursor)),
-        Mode::VisualBlock => block_target(text, view.anchor, view.cursor, view.block_columns, tab),
+        Mode::VisualBlock => block_target_with_eol(
+            text,
+            view.anchor,
+            view.cursor,
+            view.block_columns,
+            view.block_eol,
+            tab,
+        ),
         _ => ResolvedTarget::character(
             view.anchor.min(view.cursor)..next(text, view.anchor.max(view.cursor)),
         ),
@@ -251,16 +265,48 @@ pub(crate) fn block_target(
     columns: (usize, usize),
     tab: usize,
 ) -> ResolvedTarget {
-    let cols = columns.0.min(columns.1)..columns.0.max(columns.1).saturating_add(1);
+    block_target_with_eol(text, anchor, cursor, columns, false, tab)
+}
+pub(crate) fn block_target_with_eol(
+    text: &str,
+    anchor: usize,
+    cursor: usize,
+    columns: (usize, usize),
+    eol: bool,
+    tab: usize,
+) -> ResolvedTarget {
+    let left = columns.0.min(columns.1);
+    let right = columns.0.max(columns.1);
+    let mut max_end = if eol {
+        left
+    } else {
+        // Include the full display width of any wide char under the right edge
+        // of the block (anchor/cursor), matching Neovim's Visual-Block endpoint.
+        let mut end_col = right.saturating_add(1);
+        for (pos, col) in [(anchor, columns.0), (cursor, columns.1)] {
+            if col == right && pos < end(text, pos) {
+                let g = &text[pos..next(text, pos)];
+                end_col = end_col.max(col.saturating_add(cell_width(g, col, tab)));
+            }
+        }
+        end_col
+    };
     let ranges = (row(text, anchor.min(cursor))..=row(text, anchor.max(cursor)))
         .map(|line| {
             let s = line_at(text, line);
-            let a = at_column(text, s, cols.start, tab);
-            let b = at_column(text, s, cols.end, tab);
-            a..if b < end(text, s) && display_column(text, b, tab) < cols.end {
-                next(text, b)
+            let e = end(text, s);
+            let a = at_column(text, s, left, tab);
+            if eol {
+                let line_width = display_column(text, e, tab);
+                max_end = max_end.max(line_width);
+                a..e
             } else {
-                b
+                let b = at_column(text, s, max_end, tab);
+                a..if b < e && display_column(text, b, tab) < max_end {
+                    next(text, b)
+                } else {
+                    b
+                }
             }
         })
         .collect();
@@ -268,7 +314,7 @@ pub(crate) fn block_target(
         destination: cursor,
         ranges,
         kind: SelectionKind::Block,
-        block_columns: Some(cols),
+        block_columns: Some(left..max_end),
     }
 }
 
@@ -408,7 +454,9 @@ pub(crate) fn resolve_target(
                     };
                     to = word_forward(text, last, 1, key == "W");
                     if operator.is_some() {
-                        if class(text, last, false) != 0 && to > end(text, last) {
+                        if (class(text, last, false) != 0 || operator == Some(Operator::Change))
+                            && to > end(text, last)
+                        {
                             to = end(text, last);
                         }
                         to = to.min(end(text, normal_cursor(text, text.len())));
@@ -668,7 +716,9 @@ pub(crate) fn motion_target(
         match kind {
             SelectionKind::Line => linewise = true,
             SelectionKind::Character => {
-                inclusive = linewise || !inclusive;
+                // In Neovim, forcing characterwise on a linewise motion (`dv'a`)
+                // makes it exclusive; on a characterwise motion it toggles.
+                inclusive = !linewise && !inclusive;
                 linewise = false;
             }
             SelectionKind::Block => {
@@ -684,7 +734,12 @@ pub(crate) fn motion_target(
     }
     let mut lo = at.min(to);
     let mut hi = at.max(to);
-    if !linewise && !inclusive && row(text, lo) < row(text, hi) && start(text, hi) == hi {
+    if forced.is_none()
+        && !linewise
+        && !inclusive
+        && row(text, lo) < row(text, hi)
+        && start(text, hi) == hi
+    {
         hi = prev(text, hi);
         if lo <= first_nonblank(text, lo) {
             linewise = true;

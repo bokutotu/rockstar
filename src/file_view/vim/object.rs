@@ -147,7 +147,10 @@ pub(super) fn text_object(
             }
             let pairs = bracket_pairs(text, open, close);
             if enclosing.is_empty() {
-                if let Some((i, _)) = text[at..].char_indices().find(|(_, c)| *c == open) {
+                if let Some((i, _)) = text[at..end(text, at)]
+                    .char_indices()
+                    .find(|(_, c)| *c == open)
+                {
                     enclosing.push(at + i);
                 }
             }
