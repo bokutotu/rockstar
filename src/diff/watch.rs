@@ -40,6 +40,7 @@ enum Message {
 
 pub(crate) struct DiffWatches {
     commands: mpsc::Sender<WatchCommand>,
+    _inert_senders: Option<(async_channel::Sender<Message>, async_channel::Sender<()>)>,
     repositories: HashMap<PathBuf, WatchedRepository>,
     changed: HashSet<PathBuf>,
     invalidated: HashSet<PathBuf>,
@@ -57,7 +58,12 @@ impl DiffWatches {
         let (commands, requests) = mpsc::channel();
         let overflow = Arc::new(AtomicBool::new(false));
         let worker_overflow = overflow.clone();
-        std::thread::spawn(move || watch_worker(requests, sender, worker_overflow, overflow_tx));
+        let inert_senders = if crate::fs_watch::os_watcher_disabled() {
+            Some((sender, overflow_tx))
+        } else {
+            std::thread::spawn(move || watch_worker(requests, sender, worker_overflow, overflow_tx));
+            None
+        };
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 enum Wake {
@@ -127,6 +133,7 @@ impl DiffWatches {
         .detach();
         Self {
             commands,
+            _inert_senders: inert_senders,
             repositories: HashMap::new(),
             changed: HashSet::new(),
             invalidated: HashSet::new(),

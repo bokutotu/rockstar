@@ -53,12 +53,12 @@ tree-sitter-xml = "0.7"
 gpui-kit = { version = "0.8.1", features = ["test-support"] }
 
 [patch.crates-io]
-# Pandoc-style single-dollar math boundaries; see vendor/README.md.
-markdown = { path = "vendor/markdown" }
 # Keep X11 IME coordinates updating during composition; see vendor/README.md.
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 # Native inlay / block annotations without modifying source text.
 gpui-base = { path = "vendor/gpui-base" }
+# CJK SVG fallback, starred environments, and extended LaTeX math support; see vendor/README.md.
+latex-rust = { path = "vendor/latex-rust" }
 
 [profile.dev]
 debug = 1

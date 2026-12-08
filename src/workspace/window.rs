@@ -75,7 +75,9 @@ impl WorkspaceWindow {
             tabs: vec![tab],
             active: 0,
         });
-        this.warmup_devshell(id, root, devshell, window, cx);
+        if !crate::fs_watch::os_watcher_disabled() {
+            this.warmup_devshell(id, root, devshell, window, cx);
+        }
         this
     }
 

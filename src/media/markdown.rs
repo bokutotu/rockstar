@@ -105,9 +105,8 @@ impl MediaPlugin {
     /// change an already complete tag or the source offset of an earlier one.
     pub fn reconcile(&self, source: &str, cx: &mut App) {
         let mut live = HashSet::new();
-        if let Ok(root) = ::markdown::to_mdast(source, &::markdown::ParseOptions::gfm()) {
-            collect_keys(&root, source, &mut live);
-        }
+        let root = gpui_kit::base::parse_mdast(source, &::markdown::ParseOptions::gfm());
+        collect_keys(&root, source, &mut live);
         let removed = {
             let mut cache = self.cache.lock().unwrap();
             let keys = cache

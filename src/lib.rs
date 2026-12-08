@@ -17,7 +17,7 @@ mod instance;
 mod launch;
 mod lsp;
 mod markdown;
-mod math;
+pub mod math;
 mod media;
 mod mermaid;
 mod mode;
@@ -32,18 +32,19 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::Context as _;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Task, TitlebarOptions, WindowBounds, WindowOptions,
+    AnyWindowHandle, App, AppContext as _, Bounds, Point, Task, TitlebarOptions, WindowBounds,
+    WindowOptions,
     component::{Theme, ThemeMode},
     px, size,
 };
 
-use agent::{AgentError, AgentKind, ChatStart, OpenedChat, SavedSession};
+use agent::{AgentBackend, AgentError, AgentKind, ChatStart, Message, OpenedChat, SavedSession};
 use app::{dispatch_requests, open_dock_window};
 use instance::{InstanceServer, OpenWorkspaceRequest};
 use launch::{LaunchMode, StartupStatus};
@@ -82,6 +83,7 @@ pub fn open_headless_window(
     options: WindowOptions,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
+    fs_watch::disable_os_watcher_for_tests();
     syntax::init().context("Cannot initialize syntax highlighting")?;
     init_ui(cx);
     let connect = hooks.connect;
@@ -95,6 +97,47 @@ pub fn open_headless_window(
     )
     .context("Cannot open the Rockstar window")?;
     Ok(window)
+}
+
+/// Boot the full Rockstar application (`WorkspaceWindow`) inside a headless GPUI
+/// context with an in-memory chat backend preloaded with `messages`, and open the
+/// chat view in the active pane.
+pub fn open_headless_chat_app(
+    root: PathBuf,
+    messages: Vec<Message>,
+    cx: &mut App,
+) -> anyhow::Result<(AnyWindowHandle, AgentBackend)> {
+    fs_watch::disable_os_watcher_for_tests();
+    syntax::init().context("Cannot initialize syntax highlighting")?;
+    init_ui(cx);
+    let (agent, backend) = agent::channel();
+    let initial = Arc::new(Mutex::new(Some(OpenedChat { agent, messages })));
+    let connector: workspace::AgentConnector = Arc::new(move |_, _, _, _| {
+        initial
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("mock agent already connected"))
+    });
+    let list_sessions: workspace::SessionLister =
+        Arc::new(|_, _, _, cx| cx.background_spawn(async { Ok(Vec::new()) }));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: Point::default(),
+            size: size(px(1200.0), px(2000.0)),
+        })),
+        ..Default::default()
+    };
+    let (window, workspace) =
+        open_dock_window(options, root, connector, list_sessions, cx)
+            .context("Cannot open Rockstar window")?;
+    window
+        .update(cx, |_, window, cx| {
+            let tab = workspace.read(cx).active_tab();
+            tab.update(cx, |tab, cx| tab.new_chat(window, cx));
+        })
+        .context("Cannot open headless chat pane")?;
+    Ok((window, backend))
 }
 
 fn connect_agent(

@@ -89,12 +89,25 @@ impl MeasuredInlineObject {
                 window,
                 cx,
             );
-            let metrics = InlineMetrics {
-                size: measured,
-                baseline: presentation.baseline.unwrap_or(
+            let baseline = presentation
+                .baseline
+                .map(|b| {
+                    // Taffy layout can round `measured.height` slightly below the requested
+                    // height (e.g. when `depth == 0` and `baseline == height`). Clamp tiny
+                    // sub-pixel rounding overshoot instead of discarding the inline element.
+                    if b > measured.height && b <= measured.height + px(1.0) {
+                        measured.height
+                    } else {
+                        b
+                    }
+                })
+                .unwrap_or(
                     (measured.height - (fallback.size.height - fallback.baseline))
                         .max(Pixels::ZERO),
-                ),
+                );
+            let metrics = InlineMetrics {
+                size: measured,
+                baseline,
             };
             if metrics.is_valid() {
                 result.metrics = metrics;

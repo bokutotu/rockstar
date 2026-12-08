@@ -34,17 +34,43 @@ enum Command {
     Stop,
 }
 
+static DISABLE_OS_WATCHER: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn disable_os_watcher_for_tests() {
+    DISABLE_OS_WATCHER.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn os_watcher_disabled() -> bool {
+    DISABLE_OS_WATCHER.load(Ordering::Relaxed)
+}
+
 pub(crate) struct FsWatch {
     commands: mpsc::Sender<Command>,
+    _inert_updates: Option<async_channel::Sender<WatchUpdate>>,
 }
 
 impl FsWatch {
     pub(crate) fn new() -> (Self, async_channel::Receiver<WatchUpdate>) {
         let (commands, requests) = mpsc::channel();
         let (updates, receiver) = async_channel::bounded(EVENT_CAPACITY);
+        if DISABLE_OS_WATCHER.load(Ordering::Relaxed) {
+            return (
+                Self {
+                    commands,
+                    _inert_updates: Some(updates),
+                },
+                receiver,
+            );
+        }
         let worker_commands = commands.clone();
         std::thread::spawn(move || run_worker(requests, worker_commands, updates));
-        (Self { commands }, receiver)
+        (
+            Self {
+                commands,
+                _inert_updates: None,
+            },
+            receiver,
+        )
     }
 
     pub(crate) fn set_targets(&self, targets: WatchTargets) {

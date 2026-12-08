@@ -1,13 +1,15 @@
 # Local dependency patches
 
-## markdown 1.0.0 (markdown-rs)
+## latex-rust 3.0.1
 
-Source: the crates.io `markdown` 1.0.0 release (MIT). `src/construct/raw_text.rs`
-uses Pandoc-style boundaries for single-dollar inline math: no whitespace
-just inside either delimiter, and no ASCII digit immediately after the closer.
-An invalid closer rejects the pair so currency stays Markdown and a later
-formula can still open. Escaped dollars inside a formula are data. Code spans,
-multi-dollar spans and block math use their original rules.
+Source: the crates.io `latex-rust` 3.0.1 release (MIT / Apache-2.0).
+
+Local patches in `vendor/latex-rust/src/`:
+
+- `layout/engine.rs` & `render/svg/render.rs`: fall back to `<text font-family="Noto Sans CJK JP, sans-serif">` for characters absent from STIX Two Math (Japanese/CJK/fullwidth), render undefined `\ref`/`\eqref` labels as upright text instead of failing, and add common symbols/delimiters (`\coloneqq`, `\lbrace`, `\llbracket`, `\varGamma`, `\degree`, etc.).
+- `parser/parse/drive.rs` & `parser/parse.rs`: support starred/extended environments (`align*`, `equation*`, `gather*`, `gathered`, `multline*`, `smallmatrix`, `dcases`, `rcases`, `pmatrix*`, `subarray`, etc.), optional `[t]`/`[r]` alignment brackets, `\\[6pt]`/`\\*` row-break options, `\operatorname*` and `\,` inside `\operatorname`, `\middle`, `~` non-breaking space, and common AMS/mathtools commands.
+- `parser/text.rs` & `parser/token.rs`: support `\textnormal`, `\textup`, `\hbox`, `\emph`, `\shortintertext`, text accents (`\'`, `\"`), spacing commands, and literal `_`/`%`/`#`/`&` inside `\text{...}`.
+- `color.rs` & `dim.rs`: case-insensitive named colors, `#hex` specs, `xcolor` mixes (`red!50!blue`), and `ex`/`cm`/`mm`/`in`/`px`/`pc` units.
 
 ## gpui-pre-linux 0.3.10
 
@@ -75,6 +77,14 @@ syntax highlighting. These local extensions provide the missing display layer:
 - `set_manual_folds` publishes FileView-owned closed fold ranges independently
   of syntax-derived folding, so Vim manual folds and their open/closed state
   share the native editor's display map and hit testing.
+
+Markdown parsing in `src/text/format/md_parser.rs` replaces `markdown::to_mdast`
+with a two-pass CommonMark + GFM + Math byte scanner (removing `vendor/markdown`).
+It preserves content on opening/closing `$$` lines, treats standalone single-line
+`$$...$$` and `\[...\]` as display math, supports `\(...\)`, tracks `\text{...}`
+nested `$`, guards English and Japanese currency against false math spans, and
+keeps `|` / `\|` inside math spans intact in GFM tables. `src/text/inline_object.rs`
+also clamps sub-pixel Taffy rounding overshoot on descenderless inline math baselines.
 
 Markdown's inline parser also gives media extensions a complete paired
 `<audio>`/`<video>` element, including `<source>` children and fallback text.
