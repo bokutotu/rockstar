@@ -927,19 +927,6 @@ impl Tab {
         if matches!(mode, Mode::Search | Mode::LspPopup) {
             return file.is_some_and(|file| file.update(cx, |file, cx| file.key(key, window, cx)));
         }
-        if mode == Mode::Normal
-            && key.modifiers.control
-            && key.key == "b"
-            && !key.modifiers.shift
-            && !key.modifiers.alt
-            && !key.modifiers.platform
-            && ((file.is_none() && diff.is_none() && terminal.is_none())
-                || self.focused_target(window, cx) == Some(FocusTarget::FileTree))
-        {
-            self.pending.clear();
-            self.toggle_tree(window, cx);
-            return true;
-        }
         let k = text_key(key);
         let tree_focused = self.focused_target(window, cx) == Some(FocusTarget::FileTree);
         if tree_focused && let Some(tree) = &self.tree {
