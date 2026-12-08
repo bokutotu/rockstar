@@ -11,7 +11,7 @@ use gpui_kit::{
     FocusHandle, Focusable, Font, InteractiveElement as _, IntoElement, Keystroke, MouseButton,
     ParentElement as _, Pixels, Point, Render, Role, StatefulInteractiveElement as _, Styled as _,
     TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas,
-    component::{ActiveTheme as _, button::Button}, div, outline, point, px, size,
+    component::{ActiveTheme as _, button::Button}, div, fill, outline, point, px, size,
 };
 use std::ops::Range;
 
@@ -38,9 +38,14 @@ impl TerminalView {
         cx.observe_global::<Mode>(|_, cx| cx.notify()).detach();
         cx.observe_in(&session, window, |_, _, _, cx| cx.notify())
             .detach();
+        let focus = cx.focus_handle();
+        cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
+        cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
         Self {
             session,
-            focus: cx.focus_handle(),
+            focus,
             scroll: 0,
             bounds: Bounds::default(),
             cell: size(px(8.), px(16.)),
@@ -445,12 +450,17 @@ impl TerminalView {
             self.session.update(cx, |session, _| session.resize(size));
         }
         let cursor = self.cache.cursor;
+        let cursor_size = if self.cache.cursor_is_wide() {
+            gpui_kit::size(self.cell.width * 2., self.cell.height)
+        } else {
+            self.cell
+        };
         let next = Bounds::new(
             point(
                 bounds.left() + self.cell.width * cursor.column.0 as f32,
                 bounds.top() + self.cell.height * (cursor.line.0 + self.scroll as i32) as f32,
             ),
-            self.cell,
+            cursor_size,
         );
         if self.cursor != next {
             self.cursor = next;
@@ -475,9 +485,9 @@ impl TerminalView {
             .paint(bounds, selected, cx.theme().selection, window, cx);
         let mode = self.cache.mode;
         let cursor_shape = self.cache.cursor_shape;
+        let active_focus = self.focus.is_focused(window) && window.is_window_active();
         if self.scroll == 0
             && mode.contains(TermMode::SHOW_CURSOR)
-            && self.focus.is_focused(window)
             && cursor_shape != CursorShape::Hidden
         {
             let cursor = match cursor_shape {
@@ -486,13 +496,27 @@ impl TerminalView {
                 }
                 CursorShape::Underline => Bounds::new(
                     point(self.cursor.left(), self.cursor.bottom() - px(2.)),
-                    size(self.cell.width, px(2.)),
+                    size(self.cursor.size.width, px(2.)),
                 ),
                 _ => self.cursor,
             };
-            window.paint_quad(
-                outline(cursor, self.cache.foreground(), Default::default()).border_widths(px(1.)),
-            );
+            if active_focus && cursor_shape != CursorShape::HollowBlock {
+                window.paint_quad(fill(cursor, self.cache.foreground()));
+                if cursor_shape == CursorShape::Block {
+                    self.cache.paint_cursor_glyph(
+                        self.cursor.origin,
+                        Self::font(cx),
+                        cx.theme().mono_font_size,
+                        window,
+                        cx,
+                    );
+                }
+            } else {
+                window.paint_quad(
+                    outline(cursor, self.cache.foreground(), Default::default())
+                        .border_widths(px(1.)),
+                );
+            }
         }
         if !self.preedit.is_empty() {
             let run = TextRun {
@@ -628,5 +652,126 @@ impl EntityInputHandler for TerminalView {
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         Some(self.preedit.encode_utf16().count())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext as _, Bounds, Quad, ScaledPixels, TestAppContext, VisualTestContext};
+
+    use super::{TerminalSession, TerminalView};
+    use crate::{
+        mode::Mode,
+        terminal::{TerminalKind, TerminalProcess},
+    };
+
+    fn same_bounds(a: Bounds<ScaledPixels>, b: Bounds<ScaledPixels>) -> bool {
+        (a.origin.x.0 - b.origin.x.0).abs() < 0.5
+            && (a.origin.y.0 - b.origin.y.0).abs() < 0.5
+            && (a.size.width.0 - b.size.width.0).abs() < 0.5
+            && (a.size.height.0 - b.size.height.0).abs() < 0.5
+    }
+
+    fn is_hollow_quad(quad: &Quad) -> bool {
+        quad.background.is_transparent()
+            && quad.border_color.a > 0.
+            && quad.border_widths.top.0 > 0.
+    }
+
+    fn is_solid_quad(quad: &Quad) -> bool {
+        !quad.background.is_transparent()
+    }
+
+    fn is_cell_sized(quad: &Quad) -> bool {
+        let w = quad.bounds.size.width.0;
+        let h = quad.bounds.size.height.0;
+        w > 2. && w < 40. && h > 4. && h < 60.
+    }
+
+    #[gpui_kit::test]
+    fn cursor_switches_between_hollow_and_solid_with_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Mode::Normal);
+        });
+
+        let process = TerminalProcess::from_bytes_for_test(b"hello\r");
+
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let session =
+                cx.new(|cx| TerminalSession::new(1, TerminalKind::Shell, process, window, cx));
+            TerminalView::new(session, window, cx)
+        });
+
+        // 1. Unfocused pane in an active window: cursor is painted hollow (outline only).
+        VisualTestContext::update(vcx, |window, cx| {
+            window.activate_window();
+            window.blur(cx);
+        });
+        vcx.run_until_parked();
+        let cursor_bounds = VisualTestContext::update(vcx, |window, cx| {
+            assert!(window.is_window_active());
+            window.draw(cx).clear(cx);
+            let mut hollow_bounds = Vec::new();
+            for q in window
+                .painted_quads()
+                .into_iter()
+                .filter(|q| is_hollow_quad(q) && is_cell_sized(q))
+            {
+                if !hollow_bounds.iter().any(|b| same_bounds(*b, q.bounds)) {
+                    hollow_bounds.push(q.bounds);
+                }
+            }
+            assert_eq!(
+                hollow_bounds.len(),
+                1,
+                "expected one hollow cursor region when unfocused, got: {hollow_bounds:?}"
+            );
+            hollow_bounds[0]
+        });
+
+        // 2. Focused in an active window: the same cursor becomes solid and is no longer hollow.
+        VisualTestContext::update(vcx, |window, cx| {
+            let focus = view.read(cx).focus.clone();
+            focus.focus(window, cx);
+        });
+        vcx.run_until_parked();
+        VisualTestContext::update(vcx, |window, cx| {
+            assert!(window.is_window_active());
+            window.draw(cx).clear(cx);
+            let at_cursor: Vec<_> = window
+                .painted_quads()
+                .into_iter()
+                .filter(|q| same_bounds(q.bounds, cursor_bounds))
+                .collect();
+            assert!(
+                at_cursor.iter().any(is_solid_quad),
+                "expected a solid cursor quad when focused, got: {at_cursor:?}"
+            );
+            assert!(
+                !at_cursor.iter().any(is_hollow_quad),
+                "focused cursor must not remain hollow, got: {at_cursor:?}"
+            );
+        });
+
+        // 3. Inactive window: the same cursor returns to hollow.
+        vcx.deactivate_window();
+        VisualTestContext::update(vcx, |window, cx| {
+            assert!(!window.is_window_active());
+            window.draw(cx).clear(cx);
+            let at_cursor: Vec<_> = window
+                .painted_quads()
+                .into_iter()
+                .filter(|q| same_bounds(q.bounds, cursor_bounds))
+                .collect();
+            assert!(
+                at_cursor.iter().any(is_hollow_quad),
+                "expected a hollow cursor quad when window is inactive, got: {at_cursor:?}"
+            );
+            assert!(
+                !at_cursor.iter().any(is_solid_quad),
+                "inactive window cursor must not stay solid, got: {at_cursor:?}"
+            );
+        });
     }
 }

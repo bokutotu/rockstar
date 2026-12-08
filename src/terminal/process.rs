@@ -150,6 +150,30 @@ impl Process {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn from_bytes_for_test(bytes: &[u8]) -> Self {
+        let size = Size::default();
+        let (events_tx, events) = async_channel::bounded(256);
+        let proxy = EventProxy(events_tx);
+        let mut term = Term::new(Default::default(), &size, proxy);
+        let mut processor: ansi::Processor = ansi::Processor::new();
+        processor.advance(&mut term, bytes);
+        let screen = Arc::new(Mutex::new(Screen {
+            term,
+            size,
+            exit: None,
+        }));
+        let (commands, _receiver) = mpsc::sync_channel(16);
+        Self {
+            screen,
+            events,
+            commands,
+            stop: Arc::new(AtomicBool::new(false)),
+            child: Arc::new(Mutex::new(None)),
+            worker: None,
+        }
+    }
+
     pub(super) fn send(&self, command: Command) -> Result<()> {
         self.commands
             .try_send(command)

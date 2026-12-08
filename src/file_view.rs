@@ -103,6 +103,9 @@ impl FileView {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
         let surface = SurfaceState::new(language, line_count);
 
+        cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
         cx.on_blur(&focus, window, |this, _, cx| {
             this.vim.pending.clear();
             if let Some(insert) = &mut this.insert {

@@ -440,3 +440,105 @@ fn large_file_with_many_annotations_uses_binary_search_and_stays_fast(cx: &mut T
         });
     }
 }
+
+fn same_bounds(
+    a: gpui_kit::Bounds<gpui_kit::ScaledPixels>,
+    b: gpui_kit::Bounds<gpui_kit::ScaledPixels>,
+) -> bool {
+    (a.origin.x.0 - b.origin.x.0).abs() < 0.5
+        && (a.origin.y.0 - b.origin.y.0).abs() < 0.5
+        && (a.size.width.0 - b.size.width.0).abs() < 0.5
+        && (a.size.height.0 - b.size.height.0).abs() < 0.5
+}
+
+fn is_hollow_quad(quad: &gpui_kit::Quad) -> bool {
+    quad.background.is_transparent()
+        && quad.border_color.a > 0.
+        && quad.border_widths.top.0 > 0.
+}
+
+fn is_solid_quad(quad: &gpui_kit::Quad) -> bool {
+    !quad.background.is_transparent()
+}
+
+fn is_cell_sized(quad: &gpui_kit::Quad) -> bool {
+    let w = quad.bounds.size.width.0;
+    let h = quad.bounds.size.height.0;
+    w > 2. && w < 40. && h > 4. && h < 60.
+}
+
+#[gpui_kit::test]
+fn cursor_switches_between_hollow_and_solid_with_focus(cx: &mut TestAppContext) {
+    let (view, vcx) = open_file_view(cx, "cursor.txt", "alpha\nbeta\n".into());
+
+    // 1. Unfocused pane in an active window: block cursor is painted hollow (outline only).
+    VisualTestContext::update(vcx, |window, cx| {
+        window.activate_window();
+        window.blur(cx);
+    });
+    vcx.run_until_parked();
+    let cursor_bounds = VisualTestContext::update(vcx, |window, cx| {
+        assert!(window.is_window_active());
+        window.draw(cx).clear(cx);
+        let mut hollow_bounds = Vec::new();
+        for q in window
+            .painted_quads()
+            .into_iter()
+            .filter(|q| is_hollow_quad(q) && is_cell_sized(q))
+        {
+            if !hollow_bounds.iter().any(|b| same_bounds(*b, q.bounds)) {
+                hollow_bounds.push(q.bounds);
+            }
+        }
+        assert_eq!(
+            hollow_bounds.len(),
+            1,
+            "expected one hollow cursor region when unfocused, got: {hollow_bounds:?}"
+        );
+        hollow_bounds[0]
+    });
+
+    // 2. Focused in an active window: the same cursor becomes solid and is no longer hollow.
+    VisualTestContext::update(vcx, |window, cx| {
+        let focus = view.read(cx).focus.clone();
+        focus.focus(window, cx);
+    });
+    vcx.run_until_parked();
+    VisualTestContext::update(vcx, |window, cx| {
+        assert!(window.is_window_active());
+        window.draw(cx).clear(cx);
+        let at_cursor: Vec<_> = window
+            .painted_quads()
+            .into_iter()
+            .filter(|q| same_bounds(q.bounds, cursor_bounds))
+            .collect();
+        assert!(
+            at_cursor.iter().any(is_solid_quad),
+            "expected a solid cursor quad when focused, got: {at_cursor:?}"
+        );
+        assert!(
+            !at_cursor.iter().any(is_hollow_quad),
+            "focused cursor must not remain hollow, got: {at_cursor:?}"
+        );
+    });
+
+    // 3. Inactive window: the same cursor returns to hollow.
+    vcx.deactivate_window();
+    VisualTestContext::update(vcx, |window, cx| {
+        assert!(!window.is_window_active());
+        window.draw(cx).clear(cx);
+        let at_cursor: Vec<_> = window
+            .painted_quads()
+            .into_iter()
+            .filter(|q| same_bounds(q.bounds, cursor_bounds))
+            .collect();
+        assert!(
+            at_cursor.iter().any(is_hollow_quad),
+            "expected a hollow cursor quad when window is inactive, got: {at_cursor:?}"
+        );
+        assert!(
+            !at_cursor.iter().any(is_solid_quad),
+            "inactive window cursor must not stay solid, got: {at_cursor:?}"
+        );
+    });
+}

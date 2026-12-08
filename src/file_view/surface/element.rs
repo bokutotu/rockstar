@@ -60,6 +60,8 @@ pub(crate) struct SurfacePrepaint {
     current_row_y: Option<Pixels>,
     cursor_rect: Option<Bounds<Pixels>>,
     cursor_is_block: bool,
+    cursor_active: bool,
+    cursor_glyph: Option<ShapedLine>,
     preedit_origin: Option<Point<Pixels>>,
     preedit_shaped: Option<ShapedLine>,
     v_track: Option<Bounds<Pixels>>,
@@ -115,6 +117,11 @@ impl Element for SourceSurfaceElement {
         let font_size = theme.mono_font_size;
         let line_height = px((f32::from(font_size) * EDITOR_LINE_HEIGHT_FACTOR).round().max(1.));
         let foreground = theme.foreground;
+        let editor_bg = theme
+            .highlight_theme
+            .style
+            .editor_background
+            .unwrap_or(theme.background);
         let muted_foreground = theme.muted_foreground;
         let diagnostic_colors = (
             theme.highlight_theme.style.status.error(cx),
@@ -139,6 +146,7 @@ impl Element for SourceSurfaceElement {
             let mode = view.vim.mode;
             let tab_size = view.indent.max(1);
             let focused = view.focus.is_focused(window);
+            let active_focus = focused && window.is_window_active();
 
             view.surface.line_height = line_height;
             view.surface.cache.begin_frame(
@@ -438,10 +446,11 @@ impl Element for SourceSurfaceElement {
             let cursor_display_row = view.surface.projection.line_to_display_row(cursor_line);
             let cursor_y = origin_y + line_height * cursor_display_row as f32;
             let cursor_line_start = buffer.line_start(cursor_line);
+            let cursor_line_end = buffer.line_end(cursor_line);
             let cursor_local = cursor.saturating_sub(cursor_line_start);
+            let next_offset = next(&buffer.text, cursor).min(cursor_line_end);
             let (cursor_x, char_width) = if let Some(cached) = view.surface.cache.get(cursor_line) {
                 let x = cached.x_for_source_offset(cursor_local);
-                let next_offset = next(&buffer.text, cursor).min(buffer.line_end(cursor_line));
                 let next_local = next_offset.saturating_sub(cursor_line_start);
                 let w = if next_local > cursor_local {
                     (cached.x_for_source_offset(next_local) - x).max(view.surface.cell_width)
@@ -455,9 +464,12 @@ impl Element for SourceSurfaceElement {
 
             let cursor_is_block = !mode.is_insert()
                 || matches!(mode, Mode::Replace | Mode::VirtualReplace);
-            let cursor_rect = if focused {
-                let w = if cursor_is_block { char_width } else { px(1.5) };
-                let rect = Bounds::new(point(cursor_x, cursor_y), size(w, line_height));
+            let cursor_rect = if cursor_is_block {
+                let rect = Bounds::new(point(cursor_x, cursor_y), size(char_width, line_height));
+                view.surface.cursor_bounds = Some(rect);
+                Some(rect)
+            } else if active_focus {
+                let rect = Bounds::new(point(cursor_x, cursor_y), size(px(1.5), line_height));
                 view.surface.cursor_bounds = Some(rect);
                 Some(rect)
             } else {
@@ -465,8 +477,32 @@ impl Element for SourceSurfaceElement {
                     Some(Bounds::new(point(cursor_x, cursor_y), size(px(1.5), line_height)));
                 None
             };
+            let cursor_glyph = if cursor_is_block && active_focus {
+                let glyph = &buffer.text[cursor..next_offset];
+                if !glyph.is_empty() && glyph != "\t" {
+                    let glyph_text: SharedString = glyph.to_owned().into();
+                    let run = TextRun {
+                        len: glyph_text.len(),
+                        font: font.clone(),
+                        color: editor_bg,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    Some(window.text_system().shape_line(
+                        glyph_text,
+                        font_size,
+                        &[run],
+                        None,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
-            let (preedit_origin, preedit_shaped) = if !view.surface.preedit.is_empty() && focused {
+            let (preedit_origin, preedit_shaped) = if !view.surface.preedit.is_empty() && active_focus {
                 let preedit_text: SharedString = view.surface.preedit.clone().into();
                 let run = TextRun {
                     len: preedit_text.len(),
@@ -582,6 +618,8 @@ impl Element for SourceSurfaceElement {
                 current_row_y,
                 cursor_rect,
                 cursor_is_block,
+                cursor_active: active_focus,
+                cursor_glyph,
                 preedit_origin,
                 preedit_shaped,
                 v_track,
@@ -701,10 +739,25 @@ impl Element for SourceSurfaceElement {
                     );
                 }
 
-                // Cursor (block outline in Normal/Visual/Replace, bar in Insert).
+                // Cursor (solid block with inverted glyph when actively focused,
+                // hollow outline when unfocused; bar in Insert when actively focused).
                 if let Some(rect) = prepaint.cursor_rect {
                     if prepaint.cursor_is_block {
-                        window.paint_quad(outline(rect, fg, Default::default()));
+                        if prepaint.cursor_active {
+                            window.paint_quad(fill(rect, fg));
+                            if let Some(glyph) = &prepaint.cursor_glyph {
+                                let _ = glyph.paint(
+                                    rect.origin,
+                                    prepaint.line_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        } else {
+                            window.paint_quad(outline(rect, fg, Default::default()));
+                        }
                     } else {
                         window.paint_quad(fill(rect, caret_color));
                     }

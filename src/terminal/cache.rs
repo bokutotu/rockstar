@@ -12,7 +12,7 @@ use alacritty_terminal::{
     vte::ansi::{CursorShape, NamedColor, Rgb},
 };
 use gpui_kit::{
-    App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, ShapedLine, SharedString, Size,
+    App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Point, ShapedLine, SharedString, Size,
     StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
 };
 use std::ops::Range;
@@ -105,6 +105,48 @@ impl RenderCache {
 
     pub fn background(&self) -> Hsla {
         to_color(self.palette[NamedColor::Background as usize])
+    }
+
+    fn cursor_cell(&self) -> Option<&Cell> {
+        let row = usize::try_from(self.cursor.line.0).ok()?;
+        self.rows.get(row)?.cells.get(self.cursor.column.0)
+    }
+
+    pub fn cursor_is_wide(&self) -> bool {
+        self.cursor_cell()
+            .is_some_and(|cell| cell.flags.contains(Flags::WIDE_CHAR))
+    }
+
+    pub fn paint_cursor_glyph(
+        &self,
+        origin: Point<Pixels>,
+        font: Font,
+        font_size: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(cell) = self.cursor_cell() else {
+            return;
+        };
+        if (cell.c == ' '
+            && !cell
+                .flags
+                .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT))
+            || cell.flags.intersects(
+                Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN,
+            )
+        {
+            return;
+        }
+        let mut text = cell.c.to_string();
+        if let Some(zero) = cell.zerowidth() {
+            text.extend(zero);
+        }
+        let run = text_run(text.len(), font, self.background(), cell.flags);
+        let line = window
+            .text_system()
+            .shape_line(text.into(), font_size, &[run], None);
+        let _ = line.paint(origin, self.cell.height, TextAlign::Left, None, window, cx);
     }
 
     pub fn prepare(&mut self, font: Font, font_size: Pixels, window: &mut Window) {
