@@ -22,7 +22,7 @@ impl EventEmitter<BufferEvent> for FileBuffer {}
 
 mod history;
 use history::UndoTree;
-pub(crate) use history::{BufferPositions, TextChange, changed_range, map_offset, map_position};
+pub(crate) use history::{BufferPositions, TextChange, changed_range, map_offset};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DiskState {

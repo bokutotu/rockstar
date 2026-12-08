@@ -125,32 +125,47 @@ pub(crate) fn mention_text(path: &str) -> String {
     }
 }
 
-/// Returns up to `limit` paths matching `query`, best first.
-pub(crate) fn fuzzy_match(paths: &[String], query: &str, limit: usize) -> Vec<String> {
+/// Returns indices of up to `limit` items matching `query`, best first.
+pub(crate) fn fuzzy_match_indices<'a, I>(items: I, query: &str, limit: usize) -> Vec<usize>
+where
+    I: IntoIterator<Item = &'a str>,
+{
     if limit == 0 {
         return Vec::new();
     }
     let query_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     let query_str: String = query_chars.iter().collect();
     let query_ascii = query_str.is_ascii().then_some(query_str.as_bytes());
-    let mut scored: Vec<(i64, &String)> = paths
-        .iter()
-        .filter_map(|path| {
-            score(&query_chars, &query_str, query_ascii, path).map(|score| (score, path))
+    let mut scored: Vec<(i64, usize, &str)> = items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, label)| {
+            score(&query_chars, &query_str, query_ascii, label)
+                .map(|score| (score, index, label))
         })
         .collect();
-    let cmp = |(a_score, a): &(i64, &String), (b_score, b): &(i64, &String)| {
+    let cmp = |(a_score, a_idx, a): &(i64, usize, &str),
+               (b_score, b_idx, b): &(i64, usize, &str)| {
         b_score
             .cmp(a_score)
             .then_with(|| a.len().cmp(&b.len()))
             .then_with(|| a.cmp(b))
+            .then_with(|| a_idx.cmp(b_idx))
     };
     if limit < scored.len() {
         scored.select_nth_unstable_by(limit - 1, cmp);
         scored.truncate(limit);
     }
     scored.sort_by(cmp);
-    scored.into_iter().map(|(_, path)| path.clone()).collect()
+    scored.into_iter().map(|(_, index, _)| index).collect()
+}
+
+/// Returns up to `limit` paths matching `query`, best first.
+pub(crate) fn fuzzy_match(paths: &[String], query: &str, limit: usize) -> Vec<String> {
+    fuzzy_match_indices(paths.iter().map(String::as_str), query, limit)
+        .into_iter()
+        .map(|index| paths[index].clone())
+        .collect()
 }
 
 fn starts_with_ascii_lower(haystack: &[u8], needle_lower: &[u8]) -> bool {

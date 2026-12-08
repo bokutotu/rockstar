@@ -1,7 +1,15 @@
-use std::{io, os::unix::process::CommandExt as _, path::PathBuf, process};
+use std::{
+    collections::VecDeque,
+    io,
+    os::unix::process::CommandExt as _,
+    path::{Path, PathBuf},
+    process,
+};
 
 use async_channel::{Receiver, Sender};
 use chrono::{DateTime, Utc};
+
+pub(crate) mod rpc;
 
 pub type AgentError = anyhow::Error;
 
@@ -158,29 +166,37 @@ impl Agent {
     }
 }
 
+pub(crate) fn arm_parent_death_signal_in_child(parent_pid: libc::pid_t) -> io::Result<()> {
+    unsafe {
+        if libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        ) == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // Do not start the agent if Rockstar exited before the signal was armed.
+        if libc::getppid() != parent_pid {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn arm_parent_death_signal(command: &mut process::Command) {
     let parent_pid = process::id() as libc::pid_t;
     // SAFETY: The child-side hook only makes syscalls and constructs OS-code
     // errors; it does not allocate or acquire locks after fork.
     unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(
-                libc::PR_SET_PDEATHSIG,
-                libc::SIGKILL as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-            ) == -1
-            {
-                return Err(io::Error::last_os_error());
-            }
-            // Do not start the agent if Rockstar exited before the signal was armed.
-            if libc::getppid() != parent_pid {
-                return Err(io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
+        command.pre_exec(move || arm_parent_death_signal_in_child(parent_pid));
     }
+}
+
+pub(crate) fn path_belongs_to(candidate: &Path, canonical_root: &Path) -> bool {
+    candidate == canonical_root || candidate.canonicalize().is_ok_and(|path| path == canonical_root)
 }
 
 pub(crate) fn return_pending_prompts(backend: &AgentBackend, prompts: Vec<String>) {
@@ -189,6 +205,25 @@ pub(crate) fn return_pending_prompts(backend: &AgentBackend, prompts: Vec<String
             .events
             .try_send(AgentEvent::PendingPromptsReturned(prompts));
     }
+}
+
+/// Close the command channel, return any unsent prompts in FIFO order (starting
+/// with `prefix`, then `queued`, then unread channel commands), and emit `error`.
+pub(crate) fn fail_session(
+    backend: &AgentBackend,
+    mut pending: Vec<String>,
+    queued: &mut VecDeque<PromptRequest>,
+    error: AgentError,
+) {
+    backend.commands.close();
+    pending.extend(queued.drain(..).map(|prompt| prompt.text));
+    while let Ok(command) = backend.commands.try_recv() {
+        if let AgentCommand::Prompt(prompt) = command {
+            pending.push(prompt.text);
+        }
+    }
+    return_pending_prompts(backend, pending);
+    let _ = backend.events.try_send(AgentEvent::Error(error));
 }
 
 /// Preserve ordinary spaces, including those inside quoted shell arguments,
@@ -204,6 +239,14 @@ pub(crate) fn sanitize_activity(text: &str) -> String {
             }
         })
         .collect()
+}
+
+pub(crate) fn sort_sessions(sessions: &mut [SavedSession]) {
+    sessions.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.detail.cmp(&b.detail))
+    });
 }
 
 pub(crate) fn summarize_title(raw: Option<&str>) -> String {

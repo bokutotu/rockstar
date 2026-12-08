@@ -1,11 +1,14 @@
 //! The resume picker does not change a conversation until a selection is opened.
 use gpui_kit::{
     Task, TestSupportExt as _, WeakEntity,
-    component::input::{Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
+    component::input::{InputEvent, InputState},
 };
 
 use super::*;
-use crate::agent::{AgentKind, ResumeTarget, SavedSession};
+use crate::{
+    agent::{AgentKind, ResumeTarget, SavedSession},
+    picker_dialog::{VISIBLE_CANDIDATES, open_picker_dialog, picker_shell},
+};
 
 impl Tab {
     pub(crate) fn open_resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -33,24 +36,7 @@ impl Tab {
             )
         });
         let focus = picker.read(cx).input.focus_handle(cx);
-        window.open_dialog(cx, move |dialog, _, cx| {
-            dialog
-                .centered()
-                .w(px(640.))
-                .min_h_0()
-                .p_3()
-                .rounded_lg()
-                .bg(cx.theme().popover)
-                .text_color(cx.theme().popover_foreground)
-                .title("Resume chat")
-                .close_button(false)
-                .keyboard(false)
-                .entrance(DialogEntrance::None)
-                .on_ok(|_, _, _| false)
-                .on_close(|_, _, cx| cx.set_global(Mode::Normal))
-                .child(picker.clone())
-        });
-        focus.focus(window, cx);
+        open_picker_dialog(picker, focus, Some("Resume chat"), window, cx);
     }
 
     fn resume_from_picker(
@@ -181,11 +167,7 @@ impl ResumePicker {
                             }
                         }
                         if this.pending_scans == 0 {
-                            this.sessions.sort_by(|a, b| {
-                                b.updated_at
-                                    .cmp(&a.updated_at)
-                                    .then_with(|| a.detail.cmp(&b.detail))
-                            });
+                            crate::agent::sort_sessions(&mut this.sessions);
                             if !this.sessions.is_empty() {
                                 this.error = None;
                             }
@@ -263,63 +245,45 @@ impl Render for ResumePicker {
                 self.matches.len()
             )
         };
-        div()
-            .id("resume-picker")
-            .role(Role::Group)
-            .aria_label("Resume a saved chat")
-            .key_context("FilePicker")
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                if !this.input.read(cx).is_composing() {
-                    this.move_selection(true, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                if !this.input.read(cx).is_composing() {
-                    this.move_selection(false, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
-                if this.input.read(cx).is_composing() {
-                    return;
-                }
+        picker_shell(
+            "resume-picker",
+            "Resume a saved chat",
+            &self.input,
+            "Session query",
+            Self::move_selection,
+            |this, action, window, cx| {
                 if !action.secondary {
                     this.accept(this.selected, window, cx);
                 }
-                cx.stop_propagation();
-            }))
-            .child(Input::new(&self.input).aria_label("Session query"))
-            .child(
-                div()
-                    .id("resume-status")
-                    .role(Role::Status)
-                    .test_support()
-                    .aria_label(status.clone())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(status),
-            )
-            .when(
-                !loading && self.error.is_none() && self.matches.is_empty(),
-                |this| {
-                    this.child(if self.sessions.is_empty() {
-                        "No saved sessions for this workspace"
-                    } else {
-                        "No matching sessions"
-                    })
-                },
-            )
-            .children(
-                self.matches
-                    .iter()
-                    .enumerate()
-                    .skip(self.selected.saturating_sub(9))
-                    .take(10)
-                    .map(|(index, candidate)| {
+            },
+            cx,
+        )
+        .child(
+            div()
+                .id("resume-status")
+                .role(Role::Status)
+                .test_support()
+                .aria_label(status.clone())
+                .text_color(cx.theme().muted_foreground)
+                .child(status),
+        )
+        .when(
+            !loading && self.error.is_none() && self.matches.is_empty(),
+            |this| {
+                this.child(if self.sessions.is_empty() {
+                    "No saved sessions for this workspace"
+                } else {
+                    "No matching sessions"
+                })
+            },
+        )
+        .children(
+            self.matches
+                .iter()
+                .enumerate()
+                .skip(self.selected.saturating_sub(VISIBLE_CANDIDATES - 1))
+                .take(VISIBLE_CANDIDATES)
+                .map(|(index, candidate)| {
                         let session = &self.sessions[*candidate];
                         let agent = session.kind().name();
                         let updated = session

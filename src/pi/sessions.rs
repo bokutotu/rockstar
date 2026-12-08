@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     env,
+    fmt,
     fs::{self, File},
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
@@ -10,7 +11,10 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::Value;
 
 use crate::agent::{self, Message, ResumeTarget, SavedSession};
@@ -44,11 +48,7 @@ pub(crate) fn list_sessions(root: &Path) -> Result<Vec<SavedSession>> {
             Err(error) => eprintln!("rockstar: skipping session {}: {error:#}", path.display()),
         }
     }
-    sessions.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.detail.cmp(&b.detail))
-    });
+    agent::sort_sessions(&mut sessions);
     Ok(sessions)
 }
 
@@ -116,9 +116,12 @@ struct SessionHeader {
     timestamp: Option<String>,
 }
 
-fn read_header(reader: &mut impl BufRead) -> Result<SessionHeader> {
-    for line in reader.lines() {
-        let line = line?;
+fn read_header(reader: &mut impl BufRead, line: &mut String) -> Result<SessionHeader> {
+    loop {
+        line.clear();
+        if reader.read_line(line)? == 0 {
+            bail!("Missing pi session header");
+        }
         // pi tolerates blank/malformed lines, including a partially written tail.
         let Ok(value) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')) else {
             continue;
@@ -131,11 +134,10 @@ fn read_header(reader: &mut impl BufRead) -> Result<SessionHeader> {
         );
         return Ok(header);
     }
-    bail!("Missing pi session header")
 }
 
 fn belongs_to(header: &SessionHeader, root: &Path) -> bool {
-    header.cwd == root || header.cwd.canonicalize().is_ok_and(|cwd| cwd == root)
+    agent::path_belongs_to(&header.cwd, root)
 }
 
 /// Validate before invoking --session, which otherwise can create a new file
@@ -143,7 +145,8 @@ fn belongs_to(header: &SessionHeader, root: &Path) -> bool {
 pub(super) fn validate_session(path: &Path, root: &Path) -> Result<String> {
     let file =
         File::open(path).with_context(|| format!("Cannot open session {}", path.display()))?;
-    let header = read_header(&mut BufReader::new(file))?;
+    let mut line = String::new();
+    let header = read_header(&mut BufReader::new(file), &mut line)?;
     let root = root.canonicalize()?;
     ensure!(
         belongs_to(&header, &root),
@@ -154,7 +157,8 @@ pub(super) fn validate_session(path: &Path, root: &Path) -> Result<String> {
 
 fn read_summary(path: &Path, root: &Path) -> Result<Option<SavedSession>> {
     let mut reader = BufReader::new(File::open(path)?);
-    let header = read_header(&mut reader)?;
+    let mut line = String::new();
+    let header = read_header(&mut reader, &mut line)?;
     if !belongs_to(&header, root) {
         return Ok(None);
     }
@@ -168,46 +172,47 @@ fn read_summary(path: &Path, root: &Path) -> Result<Option<SavedSession>> {
     let mut name = None;
     let mut first_message = None;
     let mut last_activity = None;
-    for line in reader.lines() {
-        let Ok(entry) = serde_json::from_str::<Value>(&line?) else {
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let Ok(entry) = parse_summary_record(&line, first_message.is_none()) else {
             continue;
         };
-        match entry.get("type").and_then(Value::as_str) {
+        match entry.kind.as_deref() {
             Some("session_info") => {
                 name = entry
-                    .get("name")
-                    .and_then(Value::as_str)
+                    .name
+                    .as_deref()
                     .map(str::trim)
                     .filter(|name| !name.is_empty())
                     .map(str::to_owned);
             }
             Some("message") => {
-                let message = &entry["message"];
-                let role = message.get("role").and_then(Value::as_str);
+                let Some(message) = entry.message else {
+                    continue;
+                };
+                let role = message.role.as_deref();
                 if !matches!(role, Some("user" | "assistant")) {
                     continue;
                 }
                 let timestamp = message
-                    .get("timestamp")
-                    .and_then(Value::as_i64)
+                    .timestamp
                     .and_then(DateTime::<Utc>::from_timestamp_millis)
-                    .or_else(|| {
-                        entry
-                            .get("timestamp")
-                            .and_then(Value::as_str)
-                            .and_then(parse_timestamp)
-                    });
+                    .or_else(|| entry.timestamp.as_deref().and_then(parse_timestamp));
                 if let Some(timestamp) = timestamp.filter(|time| time.timestamp_millis() > 0) {
                     last_activity = Some(
                         last_activity
                             .map_or(timestamp, |previous: DateTime<Utc>| previous.max(timestamp)),
                     );
                 }
-                if role == Some("user") && first_message.is_none() {
-                    let text = content_text(&message["content"]);
-                    if !text.trim().is_empty() {
-                        first_message = Some(text);
-                    }
+                if role == Some("user")
+                    && first_message.is_none()
+                    && let Some(text) = message.content_text
+                    && !text.trim().is_empty()
+                {
+                    first_message = Some(text);
                 }
             }
             _ => {}
@@ -230,15 +235,293 @@ fn parse_timestamp(text: &str) -> Option<DateTime<Utc>> {
         .map(|time| time.with_timezone(&Utc))
 }
 
-fn content_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect(),
-        _ => String::new(),
+#[derive(Default)]
+struct SummaryRecord {
+    kind: Option<String>,
+    name: Option<String>,
+    timestamp: Option<String>,
+    message: Option<SummaryMessage>,
+}
+
+#[derive(Default)]
+struct SummaryMessage {
+    role: Option<String>,
+    timestamp: Option<i64>,
+    content_text: Option<String>,
+}
+
+fn parse_summary_record(line: &str, need_user_text: bool) -> serde_json::Result<SummaryRecord> {
+    let mut de = serde_json::Deserializer::from_str(line);
+    let record = SummaryRecordSeed { need_user_text }.deserialize(&mut de)?;
+    de.end()?;
+    Ok(record)
+}
+
+/// Zero-DOM JSON object scanner that skips ignored fields (such as multi-MB tool
+/// payloads and assistant bodies) without heap allocation while preserving
+/// field-local type tolerance and last-key-wins semantics.
+struct SummaryRecordSeed {
+    need_user_text: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for SummaryRecordSeed {
+    type Value = SummaryRecord;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SummaryRecordSeed {
+    type Value = SummaryRecord;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = SummaryRecord::default();
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "type" => out.kind = map.next_value::<MaybeString>()?.0,
+                "name" => out.name = map.next_value::<MaybeString>()?.0,
+                "timestamp" => out.timestamp = map.next_value::<MaybeString>()?.0,
+                "message" => {
+                    let capture = self.need_user_text
+                        && out.kind.as_deref().is_none_or(|kind| kind == "message");
+                    out.message = map.next_value_seed(MaybeMessageSeed { capture })?;
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(SummaryRecord::default()) }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(SummaryRecord::default()) }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(SummaryRecord::default()) }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(SummaryRecord::default()) }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(SummaryRecord::default()) }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(SummaryRecord::default()) }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(SummaryRecord::default())
+    }
+}
+
+struct MaybeMessageSeed {
+    capture: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for MaybeMessageSeed {
+    type Value = Option<SummaryMessage>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MaybeMessageSeed {
+    type Value = Option<SummaryMessage>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut msg = SummaryMessage::default();
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "role" => msg.role = map.next_value::<MaybeString>()?.0,
+                "timestamp" => msg.timestamp = map.next_value::<MaybeI64>()?.0,
+                "content" => {
+                    let capture_text = self.capture
+                        && msg.role.as_deref().is_none_or(|role| role == "user");
+                    msg.content_text = map.next_value_seed(MaybeContentSeed {
+                        capture: capture_text,
+                    })?;
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Some(msg))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct MaybeContentSeed {
+    capture: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for MaybeContentSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        if !self.capture {
+            let _ = IgnoredAny::deserialize(deserializer)?;
+            return Ok(None);
+        }
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MaybeContentSeed {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Some(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = String::new();
+        while let Some(block) = seq.next_element::<MaybeTextBlock>()? {
+            if let Some(text) = block.0 {
+                out.push_str(&text);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct MaybeTextBlock(Option<String>);
+
+impl<'de> Deserialize<'de> for MaybeTextBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BlockVisitor;
+        impl<'de> Visitor<'de> for BlockVisitor {
+            type Value = MaybeTextBlock;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut kind = None;
+                let mut text = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "type" => kind = map.next_value::<MaybeString>()?.0,
+                        "text" => text = map.next_value::<MaybeString>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(MaybeTextBlock(if kind.as_deref() == Some("text") {
+                    text
+                } else {
+                    None
+                }))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(MaybeTextBlock(None)) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(MaybeTextBlock(None)) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(MaybeTextBlock(None)) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(MaybeTextBlock(None)) }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(MaybeTextBlock(None)) }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(MaybeTextBlock(None)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MaybeTextBlock(None))
+            }
+        }
+        deserializer.deserialize_any(BlockVisitor)
+    }
+}
+
+struct MaybeString(Option<String>);
+
+impl<'de> Deserialize<'de> for MaybeString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrVisitor;
+        impl<'de> Visitor<'de> for StrVisitor {
+            type Value = MaybeString;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(MaybeString(Some(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(MaybeString(Some(v)))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MaybeString(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(MaybeString(None))
+            }
+        }
+        deserializer.deserialize_any(StrVisitor)
+    }
+}
+
+struct MaybeI64(Option<i64>);
+
+impl<'de> Deserialize<'de> for MaybeI64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IntVisitor;
+        impl<'de> Visitor<'de> for IntVisitor {
+            type Value = MaybeI64;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(MaybeI64(Some(v)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(MaybeI64(i64::try_from(v).ok()))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(MaybeI64(None)) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(MaybeI64(None)) }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(MaybeI64(None)) }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(MaybeI64(None)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MaybeI64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(MaybeI64(None))
+            }
+        }
+        deserializer.deserialize_any(IntVisitor)
     }
 }
 

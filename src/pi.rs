@@ -1,15 +1,13 @@
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Child, ChildStdin, Stdio},
+    process::Stdio,
     sync::mpsc,
     thread,
-    time::Duration,
 };
 
 use anyhow::{Context as _, anyhow, bail};
-use async_channel::{Receiver, RecvError, TryRecvError};
+use async_channel::{RecvError, TryRecvError};
 use futures_lite::future::{block_on, or};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +15,7 @@ use serde_json::Value;
 use crate::agent::{
     self, AgentBackend, AgentCommand, AgentError, AgentEvent, ChatStart, ContextUsage, Message,
     OpenedChat, PromptRequest, ResumeTarget,
+    rpc::{LineTransport, OPEN_TIMEOUT},
 };
 
 mod sessions;
@@ -254,23 +253,13 @@ enum ExtensionUiRequest {
 }
 
 struct PiCodingAgent {
-    child: Child,
-    input: ChildStdin,
-    records: Receiver<Result<PiIncomingRecord, AgentError>>,
+    transport: LineTransport<PiIncomingRecord>,
     next_request_id: u64,
     context_request_id: Option<String>,
     context_dirty: bool,
     queued: VecDeque<PromptRequest>,
     active: Option<ActiveRequest>,
     cancelling: Option<CancelState>,
-}
-
-impl Drop for PiCodingAgent {
-    fn drop(&mut self) {
-        // Also clean up failed startup/handshakes, not just established chats.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 enum ActiveRequest {
@@ -323,17 +312,19 @@ pub(crate) fn connect(
         }
         ChatStart::Resume(_) => bail!("Selected session does not belong to pi"),
     };
-    agent::arm_parent_death_signal(&mut command);
-    let mut child = command
-        .spawn()
-        .context("Could not start pi. Make sure pi is installed and available on PATH.")?;
-    let input = child.stdin.take().expect("piped pi stdin");
-    let output = child.stdout.take().expect("piped pi stdout");
-    let (record_sender, records) = async_channel::unbounded();
+    let transport = LineTransport::spawn(
+        command,
+        "Could not start pi. Make sure pi is installed and available on PATH.",
+        "pi-stdout",
+        "pi closed its output",
+        |line| {
+            serde_json::from_str::<PiIncomingRecord>(line)
+                .context("pi returned an invalid JSONL record")
+                .map(Some)
+        },
+    )?;
     let mut pi = PiCodingAgent {
-        child,
-        input,
-        records,
+        transport,
         next_request_id: 0,
         context_request_id: None,
         context_dirty: true,
@@ -341,23 +332,6 @@ pub(crate) fn connect(
         active: None,
         cancelling: None,
     };
-    let _ = thread::Builder::new()
-        .name("pi-stdout".into())
-        .spawn(move || {
-            let result = (|| -> Result<(), AgentError> {
-                for line in BufReader::new(output).lines() {
-                    let record = serde_json::from_str::<PiIncomingRecord>(&line?)
-                        .context("pi returned an invalid JSONL record")?;
-                    if record_sender.send_blocking(Ok(record)).is_err() {
-                        return Ok(());
-                    }
-                }
-                bail!("pi closed its output")
-            })();
-            if let Err(error) = result {
-                let _ = record_sender.send_blocking(Err(error));
-            }
-        })?;
 
     let (agent, backend) = agent::channel();
     let (ready, initialized) = mpsc::channel();
@@ -381,7 +355,7 @@ pub(crate) fn connect(
         })?;
     // Dropping `agent` on timeout cancels the handshake and its child process.
     let messages = initialized
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(OPEN_TIMEOUT)
         .context("Timed out or disconnected while opening the pi session")??;
     Ok(OpenedChat { agent, messages })
 }
@@ -420,7 +394,8 @@ impl PiCodingAgent {
         loop {
             let record = or(
                 async {
-                    self.records
+                    self.transport
+                        .incoming
                         .recv()
                         .await
                         .context("pi disconnected during startup")?
@@ -446,22 +421,13 @@ impl PiCodingAgent {
         let result = block_on(self.process_requests(&backend));
         if let Err(error) = result {
             // Do not lose unsubmitted text when the connection fails mid-cancel.
-            backend.commands.close();
-            let mut pending = match self.cancelling.take() {
+            let pending = match self.cancelling.take() {
                 Some(CancelState::ClearingQueue {
                     pending_prompts, ..
                 }) => pending_prompts,
                 _ => Vec::new(),
             };
-            pending.extend(self.queued.drain(..).map(|prompt| prompt.text));
-            while let Ok(command) = backend.commands.try_recv() {
-                if let AgentCommand::Prompt(prompt) = command {
-                    pending.push(prompt.text);
-                }
-            }
-            agent::return_pending_prompts(&backend, pending);
-            // A failed session must not terminate the other open chats.
-            let _ = backend.events.try_send(AgentEvent::Error(error));
+            agent::fail_session(&backend, pending, &mut self.queued, error);
         }
     }
 
@@ -493,7 +459,7 @@ impl PiCodingAgent {
                         },
                         or(
                             async { Incoming::Command(backend.commands.recv().await) },
-                            async { Incoming::Record(self.records.recv().await) },
+                            async { Incoming::Record(self.transport.incoming.recv().await) },
                         ),
                     )
                     .await
@@ -696,11 +662,7 @@ impl PiCodingAgent {
     }
 
     fn write_record(&mut self, record: &PiOutgoingRecord) -> Result<(), AgentError> {
-        let input = &mut self.input;
-        serde_json::to_writer(&mut *input, record)?;
-        input.write_all(b"\n")?;
-        input.flush()?;
-        Ok(())
+        self.transport.write_json_line(record)
     }
 
     fn handle_extension(&mut self, record: &PiIncomingRecord) -> Result<(), AgentError> {

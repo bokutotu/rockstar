@@ -128,7 +128,9 @@ impl ResolutionOutcome {
             return Ok(env.command(program));
         }
         let mut command = Command::new(program);
-        scrub_process_temp_env(&mut command);
+        scrub_temp_env(|var| {
+            command.env_remove(var);
+        });
         Ok(command)
     }
 
@@ -151,7 +153,9 @@ impl ResolutionOutcome {
         if let Some(env) = self.for_launch()? {
             env.apply_pty(command);
         } else {
-            scrub_pty_temp_env(command);
+            scrub_temp_env(|var| {
+                command.env_remove(var);
+            });
         }
         Ok(())
     }
@@ -320,7 +324,7 @@ impl WorkspaceEnv {
 fn current_stamp(root: &Path) -> Option<ManifestStamp> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let manifest = find_manifest(root, home.as_deref())?;
-    let (dir, primary, lockfile) = match &manifest {
+    let (primary, lockfile) = match &manifest {
         Manifest::Direnv { file, .. } => {
             return Some(ManifestStamp {
                 primary: file_stamp(file),
@@ -330,13 +334,12 @@ fn current_stamp(root: &Path) -> Option<ManifestStamp> {
             });
         }
         Manifest::Flake { dir } => (
-            dir.as_path(),
             file_stamp(&dir.join("flake.nix")),
             file_stamp(&dir.join("flake.lock")),
         ),
-        Manifest::Shell { dir, file } => (dir.as_path(), file_stamp(file), None),
+        Manifest::Shell { file, .. } => (file_stamp(file), None),
     };
-    let git_index = find_git_index(root, dir).and_then(|index| file_stamp(&index));
+    let git_index = find_git_index(root).and_then(|index| file_stamp(&index));
     Some(ManifestStamp {
         manifest,
         primary,
@@ -376,7 +379,7 @@ fn find_manifest(root: &Path, home: Option<&Path>) -> Option<Manifest> {
     None
 }
 
-fn find_git_index(root: &Path, manifest_dir: &Path) -> Option<PathBuf> {
+fn find_git_index(root: &Path) -> Option<PathBuf> {
     for dir in root.ancestors() {
         let dot_git = dir.join(".git");
         if dot_git.is_dir() {
@@ -390,9 +393,6 @@ fn find_git_index(root: &Path, manifest_dir: &Path) -> Option<PathBuf> {
         {
             let git_dir = dir.join(raw.trim());
             return Some(git_dir.join("index"));
-        }
-        if dir == manifest_dir && dir.parent().is_none() {
-            break;
         }
     }
     None
@@ -479,7 +479,9 @@ fn capture_environment(
     let (mut env_reader, env_writer) = UnixStream::pair()?;
     let inherited_writer = duplicate_above_stdio(env_writer.as_fd())?;
     let env_fd = inherited_writer.as_raw_fd();
-    scrub_process_temp_env(&mut command);
+    scrub_temp_env(|var| {
+        command.env_remove(var);
+    });
     command
         .args(["sh", "-c", CAPTURE_SCRIPT, "rockstar-devshell"])
         .arg(env_fd.to_string())
@@ -565,7 +567,9 @@ fn check_direnv_permission(
     state: &Mutex<EnvState>,
 ) -> Result<()> {
     let mut command = Command::new(program);
-    scrub_process_temp_env(&mut command);
+    scrub_temp_env(|var| {
+        command.env_remove(var);
+    });
     command
         .args(["status", "--json"])
         .current_dir(root)
@@ -624,19 +628,7 @@ fn spawn_loader(
             if libc::setpgid(0, 0) == -1 {
                 return Err(io::Error::last_os_error());
             }
-            if libc::prctl(
-                libc::PR_SET_PDEATHSIG,
-                libc::SIGKILL as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-            ) == -1
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::getppid() != parent_pid {
-                return Err(io::Error::from_raw_os_error(libc::ESRCH));
-            }
+            crate::agent::arm_parent_death_signal_in_child(parent_pid)?;
             if let Some(fd) = env_fd {
                 set_close_on_exec(fd, false)?;
             }
@@ -681,26 +673,15 @@ fn sanitize_captured_env(raw_env: &[u8], ambient: &[(OsString, OsString)]) -> En
         .iter()
         .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
         .collect();
-    let mut parsed: Vec<(OsString, OsString)> = Vec::new();
-    let mut index_by_key: HashMap<OsString, usize> = HashMap::new();
-
-    for (key, value) in parse_env(raw_env) {
-        if let Some(&slot) = index_by_key.get(&key) {
-            parsed[slot].1 = value;
-        } else {
-            index_by_key.insert(key.clone(), parsed.len());
-            parsed.push((key, value));
-        }
-    }
+    let mut vars: HashMap<OsString, OsString> = parse_env(raw_env).collect();
 
     // `nix develop` / `nix print-dev-env` creates an ephemeral `/tmp/nix-shell.*`
     // directory and assigns TMP/TMPDIR/TEMP/TEMPDIR to it. Remove it immediately
     // and restore the caller's temporary-directory settings only when they point
     // to a real, non-ephemeral directory (the GUI itself may have been launched
     // from an outer `nix develop` whose `/tmp/nix-shell.*` was later deleted).
-    let ephemeral_build_top = index_by_key
-        .get(OsStr::new("NIX_BUILD_TOP"))
-        .map(|&slot| parsed[slot].1.clone())
+    let ephemeral_build_top = vars
+        .remove(OsStr::new("NIX_BUILD_TOP"))
         .filter(|value| is_ephemeral_nix_shell_dir(Path::new(value)));
     if let Some(dir) = &ephemeral_build_top
         && ambient_map.get(OsStr::new("NIX_BUILD_TOP")).copied() != Some(dir.as_os_str())
@@ -708,18 +689,26 @@ fn sanitize_captured_env(raw_env: &[u8], ambient: &[(OsString, OsString)]) -> En
         let _ = fs::remove_dir_all(Path::new(dir));
     }
 
-    remove_var(&mut parsed, &mut index_by_key, OsStr::new("NIX_BUILD_TOP"));
     // Preserve the user's login shell (e.g. fish/zsh) instead of Nix's stdenv bash.
-    restore_or_unset(&mut parsed, &mut index_by_key, &ambient_map, "SHELL");
-    restore_or_unset(&mut parsed, &mut index_by_key, &ambient_map, "terminfo");
+    for preserved in ["SHELL", "terminfo"] {
+        let key = OsStr::new(preserved);
+        match ambient_map.get(key).copied() {
+            Some(original) => {
+                vars.insert(key.to_os_string(), original.to_os_string());
+            }
+            None => {
+                vars.remove(key);
+            }
+        }
+    }
 
     for temp_var in TEMP_ENV_VARS {
         let key = OsStr::new(temp_var);
-        let invalid = index_by_key.get(key).is_some_and(|&slot| {
+        let invalid = vars.get(key).is_some_and(|value| {
             ephemeral_build_top
                 .as_ref()
-                .is_some_and(|ephemeral| &parsed[slot].1 == ephemeral)
-                || !is_usable_temp_dir(&parsed[slot].1)
+                .is_some_and(|ephemeral| value == ephemeral)
+                || !is_usable_temp_dir(value)
         });
         if invalid {
             match ambient_map
@@ -727,24 +716,27 @@ fn sanitize_captured_env(raw_env: &[u8], ambient: &[(OsString, OsString)]) -> En
                 .copied()
                 .filter(|dir| is_usable_temp_dir(dir))
             {
-                Some(original) => set_var(&mut parsed, &mut index_by_key, key, original),
-                None => remove_var(&mut parsed, &mut index_by_key, key),
+                Some(original) => {
+                    vars.insert(key.to_os_string(), original.to_os_string());
+                }
+                None => {
+                    vars.remove(key);
+                }
             }
         }
     }
 
     for transient in ["SHLVL", "PWD", "OLDPWD", "_"] {
-        remove_var(&mut parsed, &mut index_by_key, OsStr::new(transient));
+        vars.remove(OsStr::new(transient));
     }
 
     for list_var in ["PATH", "XDG_DATA_DIRS"] {
-        if let Some(&slot) = index_by_key.get(OsStr::new(list_var)) {
-            parsed[slot].1 = dedup_colon_list(&parsed[slot].1);
+        if let Some(value) = vars.get_mut(OsStr::new(list_var)) {
+            *value = dedup_colon_list(value);
         }
     }
 
-    parsed.retain(|(key, _)| !key.is_empty());
-    EnvMap::from_pairs(parsed)
+    EnvMap::from_pairs(vars.into_iter().collect())
 }
 
 const TEMP_ENV_VARS: [&str; 4] = ["TMP", "TMPDIR", "TEMP", "TEMPDIR"];
@@ -762,65 +754,18 @@ fn is_usable_temp_dir(value: &OsStr) -> bool {
     path.is_absolute() && !is_ephemeral_nix_shell_dir(path) && path.is_dir()
 }
 
-fn scrub_process_temp_env(command: &mut Command) {
-    command.env_remove("NIX_BUILD_TOP");
+fn scrub_temp_env(mut remove: impl FnMut(&str)) {
+    remove("NIX_BUILD_TOP");
     for var in TEMP_ENV_VARS {
         if env::var_os(var).is_some_and(|value| !is_usable_temp_dir(&value)) {
-            command.env_remove(var);
+            remove(var);
         }
-    }
-}
-
-fn scrub_pty_temp_env(command: &mut portable_pty::CommandBuilder) {
-    command.env_remove("NIX_BUILD_TOP");
-    for var in TEMP_ENV_VARS {
-        if env::var_os(var).is_some_and(|value| !is_usable_temp_dir(&value)) {
-            command.env_remove(var);
-        }
-    }
-}
-
-fn restore_or_unset(
-    vars: &mut Vec<(OsString, OsString)>,
-    index: &mut HashMap<OsString, usize>,
-    ambient: &HashMap<&OsStr, &OsStr>,
-    name: &str,
-) {
-    let key = OsStr::new(name);
-    match ambient.get(key).copied() {
-        Some(original) => set_var(vars, index, key, original),
-        None => remove_var(vars, index, key),
-    }
-}
-
-fn set_var(
-    vars: &mut Vec<(OsString, OsString)>,
-    index: &mut HashMap<OsString, usize>,
-    key: &OsStr,
-    value: &OsStr,
-) {
-    if let Some(&slot) = index.get(key) {
-        vars[slot].1 = value.to_os_string();
-    } else {
-        index.insert(key.to_os_string(), vars.len());
-        vars.push((key.to_os_string(), value.to_os_string()));
-    }
-}
-
-fn remove_var(
-    vars: &mut [(OsString, OsString)],
-    index: &mut HashMap<OsString, usize>,
-    key: &OsStr,
-) {
-    if let Some(slot) = index.remove(key) {
-        vars[slot].0.clear();
-        vars[slot].1.clear();
     }
 }
 
 fn dedup_colon_list(value: &OsStr) -> OsString {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    let mut out = Vec::with_capacity(value.as_bytes().len());
     for part in value.as_bytes().split(|&b| b == b':') {
         if part.is_empty() {
             continue;
@@ -830,7 +775,7 @@ fn dedup_colon_list(value: &OsStr) -> OsString {
         } else {
             part
         };
-        if seen.insert(normalized.to_vec()) {
+        if seen.insert(normalized) {
             if !out.is_empty() {
                 out.push(b':');
             }

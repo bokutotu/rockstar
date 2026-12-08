@@ -1,8 +1,9 @@
 //! Selection is committed only on Enter/click, never while browsing candidates.
 use super::*;
+use crate::picker_dialog::{VISIBLE_CANDIDATES, open_picker_dialog, picker_shell};
 use gpui_kit::{
-    WeakEntity,
-    component::input::{Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
+    TestSupportExt as _, WeakEntity,
+    component::input::{InputEvent, InputState},
 };
 
 #[derive(Clone, Copy)]
@@ -50,24 +51,7 @@ pub(super) fn open(
         }
     });
     let focus = picker.read(cx).input.focus_handle(cx);
-    window.open_dialog(cx, move |dialog, _, cx| {
-        dialog
-            .centered()
-            .w(px(640.))
-            .min_h_0()
-            .p_3()
-            .rounded_lg()
-            .bg(cx.theme().popover)
-            .text_color(cx.theme().popover_foreground)
-            .title(title)
-            .close_button(false)
-            .keyboard(false)
-            .entrance(DialogEntrance::None)
-            .on_ok(|_, _, _| false)
-            .on_close(|_, _, cx| cx.set_global(Mode::Normal))
-            .child(picker.clone())
-    });
-    focus.focus(window, cx);
+    open_picker_dialog(picker, focus, Some(title), window, cx);
 }
 
 struct Switcher {
@@ -84,15 +68,11 @@ impl Switcher {
         if query.is_empty() {
             self.matches = (0..self.candidates.len()).collect();
         } else {
-            let labels = self
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.clone())
-                .collect::<Vec<_>>();
-            self.matches = crate::file_search::fuzzy_match(&labels, &query, labels.len())
-                .iter()
-                .filter_map(|label| labels.iter().position(|candidate| candidate == label))
-                .collect();
+            self.matches = crate::file_search::fuzzy_match_indices(
+                self.candidates.iter().map(|candidate| candidate.label.as_str()),
+                &query,
+                self.candidates.len(),
+            );
         }
         self.selected = 0;
         cx.notify();
@@ -104,12 +84,8 @@ impl Switcher {
         cx.notify();
     }
     fn accept(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(candidate) = self
-            .matches
-            .get(index)
-            .map(|index| &self.candidates[*index])
-        {
-            let id = candidate.id;
+        if let Some(&candidate_index) = self.matches.get(index) {
+            let id = self.candidates[candidate_index].id;
             window.close_dialog(cx);
             let _ = self
                 .owner
@@ -119,70 +95,52 @@ impl Switcher {
 }
 impl Render for Switcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("workspace-switcher")
-            .role(Role::Group)
-            .aria_label("Switch workspace or tab")
-            .key_context("FilePicker")
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                if !this.input.read(cx).is_composing() {
-                    this.move_selection(true, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                if !this.input.read(cx).is_composing() {
-                    this.move_selection(false, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &Enter, window, cx| {
-                if !this.input.read(cx).is_composing() {
-                    this.accept(this.selected, window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(Input::new(&self.input).aria_label("Switch query"))
-            .child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Enter to switch · Esc to cancel · ● current"),
-            )
-            .when(self.matches.is_empty(), |this| this.child("No matches"))
-            .children(
-                self.matches
-                    .iter()
-                    .enumerate()
-                    .skip(self.selected.saturating_sub(9))
-                    .take(10)
-                    .map(|(index, candidate)| {
-                        let candidate = &self.candidates[*candidate];
-                        div()
-                            .id(("switch-candidate", index))
-                            .role(Role::ListBoxOption)
-                            .aria_label(candidate.label.clone())
-                            .aria_selected(index == self.selected)
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .when(index == self.selected, |this| {
-                                this.bg(cx.theme().accent)
-                                    .text_color(cx.theme().accent_foreground)
-                            })
-                            .child(format!(
-                                "{}{}",
-                                if candidate.current { "● " } else { "  " },
-                                candidate.label
-                            ))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.accept(index, window, cx)
-                            }))
-                    }),
-            )
+        picker_shell(
+            "workspace-switcher",
+            "Switch workspace or tab",
+            &self.input,
+            "Switch query",
+            Self::move_selection,
+            |this, _, window, cx| this.accept(this.selected, window, cx),
+            cx,
+        )
+        .child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child("Enter to switch · Esc to cancel · ● current"),
+        )
+        .when(self.matches.is_empty(), |this| this.child("No matches"))
+        .children(
+            self.matches
+                .iter()
+                .enumerate()
+                .skip(self.selected.saturating_sub(VISIBLE_CANDIDATES - 1))
+                .take(VISIBLE_CANDIDATES)
+                .map(|(index, &candidate)| {
+                    let candidate = &self.candidates[candidate];
+                    div()
+                        .id(("switch-candidate", index))
+                        .role(Role::ListBoxOption)
+                        .aria_label(candidate.label.clone())
+                        .aria_selected(index == self.selected)
+                        .test_support()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .when(index == self.selected, |this| {
+                            this.bg(cx.theme().accent)
+                                .text_color(cx.theme().accent_foreground)
+                        })
+                        .child(format!(
+                            "{}{}",
+                            if candidate.current { "● " } else { "  " },
+                            candidate.label
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.accept(index, window, cx)
+                        }))
+                }),
+        )
     }
 }

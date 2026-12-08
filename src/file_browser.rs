@@ -14,8 +14,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Sizable as _, WindowExt as _,
         button::Button,
-        dialog::DialogEntrance,
-        input::{Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
+        input::{InputEvent, InputState, MoveDown, MoveUp},
         notification::Notification,
     },
     div,
@@ -48,23 +47,7 @@ pub(crate) fn open_finder(
 ) {
     let finder = cx.new(|cx| FileFinder::new(workspace, target, root, window, cx));
     let focus = finder.read(cx).input.focus_handle(cx);
-    window.open_dialog(cx, move |dialog, _, cx| {
-        dialog
-            .centered()
-            .w(px(640.))
-            .min_h_0()
-            .p_3()
-            .rounded_lg()
-            .bg(cx.theme().popover)
-            .text_color(cx.theme().popover_foreground)
-            .close_button(false)
-            .keyboard(false)
-            .entrance(DialogEntrance::None)
-            .on_ok(|_, _, _| false)
-            .on_close(|_, _, cx| cx.set_global(Mode::Normal))
-            .child(finder.clone())
-    });
-    focus.focus(window, cx);
+    crate::picker_dialog::open_picker_dialog(finder, focus, None, window, cx);
 }
 
 struct FileFinder {
@@ -73,7 +56,7 @@ struct FileFinder {
     root: PathBuf,
     input: Entity<InputState>,
     paths: Vec<String>,
-    matches: Vec<String>,
+    matches: Vec<usize>,
     selected: usize,
     loading: bool,
     _scan: Task<()>,
@@ -125,7 +108,11 @@ impl FileFinder {
         }
     }
     fn filter(&mut self, cx: &mut Context<Self>) {
-        self.matches = file_search::fuzzy_match(&self.paths, &self.input.read(cx).value(), 200);
+        self.matches = file_search::fuzzy_match_indices(
+            self.paths.iter().map(String::as_str),
+            &self.input.read(cx).value(),
+            200,
+        );
         self.selected = 0;
         cx.notify();
     }
@@ -140,8 +127,8 @@ impl FileFinder {
         }
     }
     fn accept(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.matches.get(index) {
-            let path = self.root.join(path);
+        if let Some(&path_index) = self.matches.get(index) {
+            let path = self.root.join(&self.paths[path_index]);
             cx.set_global(Mode::Normal);
             let _ = self.workspace.update(cx, |workspace, cx| {
                 workspace.open_file(self.target, path, window, cx)
@@ -151,82 +138,66 @@ impl FileFinder {
 }
 impl Render for FileFinder {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let first = self.selected.saturating_sub(9);
-        div()
-            .id("file-finder")
-            .role(Role::Group)
-            .aria_label("Find files")
-            .key_context("FilePicker")
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                if !this.input.read(cx).is_composing() {
-                    this.move_selection(true, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                if !this.input.read(cx).is_composing() {
-                    this.move_selection(false, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &Enter, window, cx| {
-                if !this.input.read(cx).is_composing() {
-                    this.accept(this.selected, window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(Input::new(&self.input).aria_label("File query"))
-            .child({
-                let status: String = if self.loading {
-                    "Scanning…".into()
-                } else {
-                    format!(
-                        "{} matches · Enter to open · Esc to cancel",
-                        self.matches.len()
-                    )
-                };
-                div()
-                    .id("file-finder-status")
-                    .role(Role::Status)
-                    .aria_label(status.clone())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(status)
-                    .test_support()
-            })
-            .when(!self.loading && self.matches.is_empty(), |this| {
-                this.child(div().child("No matching files"))
-            })
-            .children(
-                self.matches
-                    .iter()
-                    .enumerate()
-                    .skip(first)
-                    .take(10)
-                    .map(|(index, path)| {
-                        div()
-                            .id(("file-candidate", index))
-                            .role(Role::ListBoxOption)
-                            .aria_label(path.clone())
-                            .aria_selected(index == self.selected)
-                            .test_support()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .when(index == self.selected, |this| {
-                                this.bg(cx.theme().accent)
-                                    .text_color(cx.theme().accent_foreground)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.accept(index, window, cx)
-                            }))
-                            .child(path.clone())
-                    }),
-            )
+        let first = self
+            .selected
+            .saturating_sub(crate::picker_dialog::VISIBLE_CANDIDATES - 1);
+        crate::picker_dialog::picker_shell(
+            "file-finder",
+            "Find files",
+            &self.input,
+            "File query",
+            Self::move_selection,
+            |this, _, window, cx| this.accept(this.selected, window, cx),
+            cx,
+        )
+        .child({
+            let status: String = if self.loading {
+                "Scanning…".into()
+            } else {
+                format!(
+                    "{} matches · Enter to open · Esc to cancel",
+                    self.matches.len()
+                )
+            };
+            div()
+                .id("file-finder-status")
+                .role(Role::Status)
+                .aria_label(status.clone())
+                .text_color(cx.theme().muted_foreground)
+                .child(status)
+                .test_support()
+        })
+        .when(!self.loading && self.matches.is_empty(), |this| {
+            this.child(div().child("No matching files"))
+        })
+        .children(
+            self.matches
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(crate::picker_dialog::VISIBLE_CANDIDATES)
+                .map(|(index, &path_index)| {
+                    let path = &self.paths[path_index];
+                    div()
+                        .id(("file-candidate", index))
+                        .role(Role::ListBoxOption)
+                        .aria_label(path.clone())
+                        .aria_selected(index == self.selected)
+                        .test_support()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .when(index == self.selected, |this| {
+                            this.bg(cx.theme().accent)
+                                .text_color(cx.theme().accent_foreground)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.accept(index, window, cx)
+                        }))
+                        .child(path.clone())
+                }),
+        )
     }
 }
 

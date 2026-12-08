@@ -118,10 +118,12 @@ impl MathPlugin {
                         };
                         source
                     };
-                    let input = source.clone();
-                    let result = cx
+                    let (source, result) = cx
                         .background_executor()
-                        .spawn(async move { render_math(&input, mode) })
+                        .spawn(async move {
+                            let result = render_math(&source, mode);
+                            (source, result)
+                        })
                         .await;
                     let state = match result {
                         Ok(image) => RenderState::Ready(image),

@@ -25,6 +25,7 @@ mod mermaid;
 mod mode;
 mod pane;
 mod pi;
+mod picker_dialog;
 mod syntax;
 mod terminal;
 mod workspace;
@@ -75,6 +76,11 @@ impl Default for HeadlessHooks {
             list_sessions: Arc::new(|_, _, cx| cx.background_spawn(async { Ok(Vec::new()) })),
         }
     }
+}
+
+#[doc(hidden)]
+pub fn list_pi_sessions(root: &Path) -> anyhow::Result<Vec<SavedSession>> {
+    pi::list_sessions(root)
 }
 
 /// Initializes Rockstar's full UI stack and opens the main workspace window in an

@@ -1,11 +1,9 @@
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Child, ChildStdin, Stdio},
+    process::Stdio,
     sync::mpsc,
     thread,
-    time::Duration,
 };
 
 use anyhow::{Context as _, anyhow, bail};
@@ -18,48 +16,20 @@ use serde_json::{Value, json};
 use crate::agent::{
     self, AgentBackend, AgentCommand, AgentError, AgentEvent, ChatStart, ContextUsage, Message,
     OpenedChat, PromptRequest, ResumeTarget, SavedSession,
+    rpc::{
+        JsonRpcFrame as IncomingFrame, LIST_TIMEOUT, LineTransport, OPEN_TIMEOUT, ServerReply,
+        parse_jsonrpc_frame, send_jsonrpc_notification, send_jsonrpc_reply, send_jsonrpc_request,
+    },
 };
 
 const DEVELOPER_INSTRUCTIONS: &str = "Never request interactive user input via question tools or dialogs. If clarification is essential, ask concisely in plain assistant text; otherwise decide autonomously and proceed.";
 
-#[derive(Debug)]
-enum IncomingFrame {
-    Response {
-        id: u64,
-        result: Result<Value, String>,
-    },
-    Notification {
-        method: String,
-        params: Value,
-    },
-    ServerRequest {
-        id: Value,
-        method: String,
-        params: Value,
-    },
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ServerReply {
-    Result(Value),
-    Error { code: i64, message: String },
-}
-
 struct CodexAgent {
-    child: Child,
-    input: ChildStdin,
-    frames: Receiver<Result<IncomingFrame, AgentError>>,
+    transport: LineTransport<IncomingFrame>,
     next_request_id: u64,
     thread_id: String,
     queued: VecDeque<PromptRequest>,
     active: Option<ActiveTurn>,
-}
-
-impl Drop for CodexAgent {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 struct ActiveTurn {
@@ -144,7 +114,7 @@ pub(crate) fn connect(
             }
         })?;
     let messages = initialized
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(OPEN_TIMEOUT)
         .context("Timed out or disconnected while opening the codex session")??;
     Ok(OpenedChat { agent, messages })
 }
@@ -158,12 +128,13 @@ pub(crate) fn list_sessions(
         .context("Cannot resolve the workspace directory")?;
     let mut codex = spawn_app_server(&root, env, Stdio::null())?;
     let (done_tx, done_rx) = mpsc::channel();
+    let (_cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
     let root_for_rpc = root.clone();
     thread::Builder::new()
         .name("codex-list".into())
         .spawn(move || {
             let result = block_on(async {
-                codex.initialize_handshake(None).await?;
+                codex.initialize_handshake(None, Some(&cancel_rx)).await?;
                 let id = codex.next_id();
                 codex.send_request(
                     id,
@@ -177,13 +148,13 @@ pub(crate) fn list_sessions(
                         "useStateDbOnly": true,
                     }),
                 )?;
-                let response = codex.read_response(id, None).await?;
+                let response = codex.read_response(id, None, Some(&cancel_rx)).await?;
                 parse_thread_list(&response, &root_for_rpc)
             });
             let _ = done_tx.send(result);
         })?;
     done_rx
-        .recv_timeout(Duration::from_secs(15))
+        .recv_timeout(LIST_TIMEOUT)
         .context("Timed out while listing codex sessions")?
 }
 
@@ -199,37 +170,15 @@ fn spawn_app_server(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(stderr);
-    agent::arm_parent_death_signal(&mut command);
-    let mut child = command
-        .spawn()
-        .context("Could not start codex. Make sure codex is installed and available on PATH.")?;
-    let input = child.stdin.take().expect("piped codex stdin");
-    let output = child.stdout.take().expect("piped codex stdout");
-    let (frame_sender, frames) = async_channel::unbounded();
-    let _ = thread::Builder::new()
-        .name("codex-stdout".into())
-        .spawn(move || {
-            let result = (|| -> Result<(), AgentError> {
-                for line in BufReader::new(output).lines() {
-                    let line = line?;
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let frame = parse_frame(&line)?;
-                    if frame_sender.send_blocking(Ok(frame)).is_err() {
-                        return Ok(());
-                    }
-                }
-                bail!("codex closed its output")
-            })();
-            if let Err(error) = result {
-                let _ = frame_sender.send_blocking(Err(error));
-            }
-        })?;
+    let transport = LineTransport::spawn(
+        command,
+        "Could not start codex. Make sure codex is installed and available on PATH.",
+        "codex-stdout",
+        "codex closed its output",
+        |line| parse_jsonrpc_frame(line, "codex"),
+    )?;
     Ok(CodexAgent {
-        child,
-        input,
-        frames,
+        transport,
         next_request_id: 0,
         thread_id: String::new(),
         queued: VecDeque::new(),
@@ -241,6 +190,7 @@ impl CodexAgent {
     async fn initialize_handshake(
         &mut self,
         backend: Option<&AgentBackend>,
+        cancel: Option<&Receiver<()>>,
     ) -> Result<(), AgentError> {
         let id = self.next_id();
         self.send_request(
@@ -255,7 +205,7 @@ impl CodexAgent {
                 "capabilities": null,
             }),
         )?;
-        self.read_response(id, backend).await?;
+        self.read_response(id, backend, cancel).await?;
         self.send_notification("initialized", None)?;
         Ok(())
     }
@@ -266,7 +216,7 @@ impl CodexAgent {
         resume_id: Option<&str>,
         backend: &AgentBackend,
     ) -> Result<Vec<Message>, AgentError> {
-        self.initialize_handshake(Some(backend)).await?;
+        self.initialize_handshake(Some(backend), None).await?;
         let cwd_str = cwd.to_string_lossy();
         match resume_id {
             None => {
@@ -281,7 +231,7 @@ impl CodexAgent {
                         "developerInstructions": DEVELOPER_INSTRUCTIONS,
                     }),
                 )?;
-                let response = self.read_response(id, Some(backend)).await?;
+                let response = self.read_response(id, Some(backend), None).await?;
                 let thread_id = response["thread"]["id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
@@ -304,7 +254,7 @@ impl CodexAgent {
                         "excludeTurns": false,
                     }),
                 )?;
-                let response = self.read_response(id, Some(backend)).await?;
+                let response = self.read_response(id, Some(backend), None).await?;
                 let thread = &response["thread"];
                 let loaded_id = thread["id"].as_str().unwrap_or(target_id);
                 if loaded_id != target_id {
@@ -343,7 +293,7 @@ impl CodexAgent {
                     "cursor": cursor,
                 }),
             )?;
-            let page = self.read_response(id, Some(backend)).await?;
+            let page = self.read_response(id, Some(backend), None).await?;
             if let Some(entries) = page.get("data").and_then(Value::as_array) {
                 for entry in entries {
                     if let Some(message) = item_to_message(&entry["item"]) {
@@ -367,14 +317,16 @@ impl CodexAgent {
         &mut self,
         expected_id: u64,
         backend: Option<&AgentBackend>,
+        cancel: Option<&Receiver<()>>,
     ) -> Result<Value, AgentError> {
         let mut context_events = Vec::new();
         loop {
-            let frame = match backend {
-                Some(backend) => {
+            let frame = match (backend, cancel) {
+                (Some(backend), _) => {
                     or(
                         async {
-                            self.frames
+                            self.transport
+                                .incoming
                                 .recv()
                                 .await
                                 .context("codex disconnected during startup")?
@@ -386,7 +338,28 @@ impl CodexAgent {
                     )
                     .await?
                 }
-                None => self.frames.recv().await.context("codex disconnected")??,
+                (None, Some(cancel)) => {
+                    or(
+                        async {
+                            self.transport
+                                .incoming
+                                .recv()
+                                .await
+                                .context("codex disconnected")?
+                        },
+                        async {
+                            let _ = cancel.recv().await;
+                            Err(anyhow!("Listing codex sessions was cancelled"))
+                        },
+                    )
+                    .await?
+                }
+                (None, None) => self
+                    .transport
+                    .incoming
+                    .recv()
+                    .await
+                    .context("codex disconnected")??,
             };
             match frame {
                 IncomingFrame::ServerRequest { id, method, params } => {
@@ -426,15 +399,7 @@ impl CodexAgent {
     fn run(mut self, backend: AgentBackend) {
         let result = block_on(self.process_requests(&backend));
         if let Err(error) = result {
-            backend.commands.close();
-            let mut pending: Vec<String> = self.queued.drain(..).map(|p| p.text).collect();
-            while let Ok(command) = backend.commands.try_recv() {
-                if let AgentCommand::Prompt(prompt) = command {
-                    pending.push(prompt.text);
-                }
-            }
-            agent::return_pending_prompts(&backend, pending);
-            let _ = backend.events.try_send(AgentEvent::Error(error));
+            agent::fail_session(&backend, Vec::new(), &mut self.queued, error);
         }
     }
 
@@ -459,7 +424,7 @@ impl CodexAgent {
                         },
                         or(
                             async { Incoming::Command(backend.commands.recv().await) },
-                            async { Incoming::Frame(self.frames.recv().await) },
+                            async { Incoming::Frame(self.transport.incoming.recv().await) },
                         ),
                     )
                     .await
@@ -626,47 +591,15 @@ impl CodexAgent {
     }
 
     fn send_request(&mut self, id: u64, method: &str, params: Value) -> Result<(), AgentError> {
-        self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))
+        send_jsonrpc_request(&mut self.transport, id, method, params)
     }
 
     fn send_notification(&mut self, method: &str, params: Option<Value>) -> Result<(), AgentError> {
-        let payload = match params {
-            Some(params) => json!({ "jsonrpc": "2.0", "method": method, "params": params }),
-            None => json!({ "jsonrpc": "2.0", "method": method }),
-        };
-        self.write_json(&payload)
+        send_jsonrpc_notification(&mut self.transport, method, params)
     }
 
     fn send_reply(&mut self, id: Value, reply: ServerReply) -> Result<(), AgentError> {
-        let payload = match reply {
-            ServerReply::Result(result) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result,
-            }),
-            ServerReply::Error { code, message } => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": code,
-                    "message": message,
-                },
-            }),
-        };
-        self.write_json(&payload)
-    }
-
-    fn write_json(&mut self, value: &Value) -> Result<(), AgentError> {
-        let input = &mut self.input;
-        serde_json::to_writer(&mut *input, value)?;
-        input.write_all(b"\n")?;
-        input.flush()?;
-        Ok(())
+        send_jsonrpc_reply(&mut self.transport, id, reply)
     }
 }
 
@@ -856,44 +789,6 @@ fn handle_server_request(method: &str, params: &Value) -> ServerReply {
     }
 }
 
-fn parse_frame(line: &str) -> Result<IncomingFrame, AgentError> {
-    let value: Value =
-        serde_json::from_str(line).context("codex returned an invalid JSON record")?;
-    let has_method = value
-        .get("method")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let has_id = value.get("id").filter(|id| !id.is_null()).cloned();
-    match (has_method, has_id) {
-        (Some(method), Some(id)) => Ok(IncomingFrame::ServerRequest {
-            id,
-            method,
-            params: value.get("params").cloned().unwrap_or(Value::Null),
-        }),
-        (Some(method), None) => Ok(IncomingFrame::Notification {
-            method,
-            params: value.get("params").cloned().unwrap_or(Value::Null),
-        }),
-        (None, Some(id)) => {
-            let id = id
-                .as_u64()
-                .ok_or_else(|| anyhow!("codex returned a non-numeric response id"))?;
-            let result = if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| error.to_string());
-                Err(message)
-            } else {
-                Ok(value.get("result").cloned().unwrap_or(Value::Null))
-            };
-            Ok(IncomingFrame::Response { id, result })
-        }
-        (None, None) => bail!("codex returned a JSON-RPC record with neither method nor id"),
-    }
-}
-
 fn turns_have_full_items(turns: &Value) -> bool {
     let Some(turns) = turns.as_array() else {
         return false;
@@ -1000,15 +895,10 @@ fn parse_thread_list(response: &Value, root: &Path) -> Result<Vec<SavedSession>,
             updated_at,
         });
     }
-    sessions.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.detail.cmp(&b.detail))
-    });
+    agent::sort_sessions(&mut sessions);
     Ok(sessions)
 }
 
 fn cwd_belongs_to(raw_cwd: &str, root: &Path) -> bool {
-    let candidate = Path::new(raw_cwd);
-    candidate == root || candidate.canonicalize().is_ok_and(|path| path == root)
+    agent::path_belongs_to(Path::new(raw_cwd), root)
 }
