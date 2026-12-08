@@ -19,8 +19,19 @@ impl Tab {
         let owner = cx.entity().downgrade();
         let root = self.root.clone();
         let devshell = self.devshell.clone();
-        let picker =
-            cx.new(|cx| ResumePicker::new(owner, target, request, root, devshell, window, cx));
+        let list_sessions = self.list_sessions.clone();
+        let picker = cx.new(|cx| {
+            ResumePicker::new(
+                owner,
+                target,
+                request,
+                root,
+                devshell,
+                list_sessions,
+                window,
+                cx,
+            )
+        });
         let focus = picker.read(cx).input.focus_handle(cx);
         window.open_dialog(cx, move |dialog, _, cx| {
             dialog
@@ -88,6 +99,12 @@ fn filter_sessions(sessions: &[SavedSession], query: &str) -> Vec<usize> {
         .collect()
 }
 
+pub(crate) fn default_session_lister() -> SessionLister {
+    Arc::new(|kind, root, devshell, cx| {
+        cx.background_spawn(async move { list_sessions_for_kind(kind, &root, &devshell) })
+    })
+}
+
 fn list_sessions_for_kind(
     kind: AgentKind,
     root: &Path,
@@ -108,10 +125,10 @@ fn is_missing_binary(error: &anyhow::Error) -> bool {
     })
 }
 
-type ResumeHandler = Box<dyn FnMut(ResumeTarget, &mut Window, &mut App)>;
-
 struct ResumePicker {
-    on_resume: ResumeHandler,
+    owner: WeakEntity<Tab>,
+    target: EntityId,
+    request: u64,
     input: Entity<InputState>,
     sessions: Vec<SavedSession>,
     matches: Vec<usize>,
@@ -128,28 +145,7 @@ impl ResumePicker {
         request: u64,
         root: PathBuf,
         devshell: Arc<crate::devshell::WorkspaceEnv>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::with_hooks(
-            move |kind, cx| {
-                let root = root.clone();
-                let devshell = devshell.clone();
-                cx.background_spawn(async move { list_sessions_for_kind(kind, &root, &devshell) })
-            },
-            Box::new(move |resume, window, cx| {
-                let _ = owner.update(cx, |owner, cx| {
-                    owner.resume_from_picker(target, request, resume, window, cx);
-                });
-            }),
-            window,
-            cx,
-        )
-    }
-
-    fn with_hooks(
-        mut spawn_scan: impl FnMut(AgentKind, &mut Context<Self>) -> Task<anyhow::Result<Vec<SavedSession>>>,
-        on_resume: ResumeHandler,
+        list_sessions: SessionLister,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -163,7 +159,7 @@ impl ResumePicker {
         let scans = AgentKind::ALL
             .into_iter()
             .map(|kind| {
-                let scan = spawn_scan(kind, cx);
+                let scan = list_sessions(kind, root.clone(), devshell.clone(), cx);
                 cx.spawn(async move |this, cx| {
                     let result = scan.await;
                     let _ = this.update(cx, |this, cx| {
@@ -202,7 +198,9 @@ impl ResumePicker {
             })
             .collect();
         Self {
-            on_resume,
+            owner,
+            target,
+            request,
             input,
             sessions: Vec::new(),
             matches: Vec::new(),
@@ -241,7 +239,11 @@ impl ResumePicker {
         };
         let resume = self.sessions[index].target.clone();
         cx.set_global(Mode::Normal);
-        (self.on_resume)(resume, window, cx);
+        let target = self.target;
+        let request = self.request;
+        let _ = self.owner.update(cx, |owner, cx| {
+            owner.resume_from_picker(target, request, resume, window, cx);
+        });
     }
 }
 
@@ -358,166 +360,5 @@ impl Render for ResumePicker {
                         .child(self.sessions[*index].detail.clone()),
                 )
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{cell::RefCell, rc::Rc};
-
-    use chrono::{TimeZone as _, Utc};
-    use gpui_kit::{
-        Point, TestAppContext, WindowBounds, WindowOptions, size,
-        test::{TestQueryExt as _, TestWindowExt as _},
-    };
-
-    use super::*;
-
-    fn session(target: ResumeTarget, title: &str, timestamp: i64) -> SavedSession {
-        SavedSession {
-            detail: format!("{title}-id"),
-            title: title.into(),
-            updated_at: Utc.timestamp_opt(timestamp, 0).unwrap(),
-            target,
-        }
-    }
-
-    #[gpui_kit::test]
-    fn waits_for_all_agents_before_showing_sessions(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (pi_tx, pi_rx) = async_channel::bounded(1);
-        let (codex_tx, codex_rx) = async_channel::bounded(1);
-        let (agy_tx, agy_rx) = async_channel::bounded(1);
-        let resumed: Rc<RefCell<Vec<ResumeTarget>>> = Rc::new(RefCell::new(Vec::new()));
-        let resumed_for_picker = resumed.clone();
-
-        let (window, _picker) = cx.update(|cx| {
-            let bounds = Bounds {
-                origin: Point::default(),
-                size: size(px(640.), px(480.)),
-            };
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    let picker = cx.new(|cx| {
-                        ResumePicker::with_hooks(
-                            move |kind, cx| {
-                                let rx = match kind {
-                                    AgentKind::Pi => pi_rx.clone(),
-                                    AgentKind::Codex => codex_rx.clone(),
-                                    AgentKind::Agy => agy_rx.clone(),
-                                };
-                                cx.background_spawn(async move {
-                                    rx.recv().await.expect("test scan channel closed")
-                                })
-                            },
-                            Box::new(move |target, _, _| {
-                                resumed_for_picker.borrow_mut().push(target);
-                            }),
-                            window,
-                            cx,
-                        )
-                    });
-                    picker.read(cx).input.focus_handle(cx).focus(window, cx);
-                    picker
-                },
-            )
-            .expect("open resume picker test window")
-        });
-
-        // Before any scan completes, stay in loading state and ignore Enter.
-        cx.run_until_parked();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(window.find("resume-status").label(), Some("Loading sessions…"));
-            assert!(window.find_all_by_role(Role::ListBoxOption).is_empty());
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert!(resumed.borrow().is_empty());
-
-        // Pi finishes first (oldest): still loading, no candidates, Enter ignored.
-        pi_tx
-            .try_send(Ok(vec![session(
-                ResumeTarget::Pi(PathBuf::from("/tmp/pi.jsonl")),
-                "pi older chat",
-                1_700_000_100,
-            )]))
-            .unwrap();
-        cx.run_until_parked();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(window.find("resume-status").label(), Some("Loading sessions…"));
-            assert!(window.find_all_by_role(Role::ListBoxOption).is_empty());
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert!(resumed.borrow().is_empty());
-
-        // Codex finishes second (middle): still loading, no candidates, Enter ignored.
-        codex_tx
-            .try_send(Ok(vec![session(
-                ResumeTarget::Codex("codex-1".into()),
-                "codex middle chat",
-                1_700_000_200,
-            )]))
-            .unwrap();
-        cx.run_until_parked();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(window.find("resume-status").label(), Some("Loading sessions…"));
-            assert!(window.find_all_by_role(Role::ListBoxOption).is_empty());
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert!(resumed.borrow().is_empty());
-
-        // Agy finishes last (newest): sorted [agy, codex, pi] with cursor at index 0 (agy).
-        agy_tx
-            .try_send(Ok(vec![session(
-                ResumeTarget::Agy("agy-1".into()),
-                "agy newest chat",
-                1_700_000_300,
-            )]))
-            .unwrap();
-        cx.run_until_parked();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(
-                window.find("resume-status").label(),
-                Some("3 matches · Enter to resume · Esc to cancel")
-            );
-            let options = window.find_all_by_role(Role::ListBoxOption);
-            assert_eq!(options.len(), 3);
-            assert!(
-                options[0]
-                    .label()
-                    .is_some_and(|label| label.starts_with("agy · agy newest chat"))
-            );
-            assert!(
-                options[1]
-                    .label()
-                    .is_some_and(|label| label.starts_with("codex · codex middle chat"))
-            );
-            assert!(
-                options[2]
-                    .label()
-                    .is_some_and(|label| label.starts_with("pi · pi older chat"))
-            );
-            assert_eq!(options[0].selected(), Some(true));
-            assert_eq!(options[1].selected(), Some(false));
-            assert_eq!(options[2].selected(), Some(false));
-
-            window.press("enter", cx);
-        })
-        .unwrap();
-        assert_eq!(
-            resumed.borrow().as_slice(),
-            &[ResumeTarget::Agy("agy-1".into())]
-        );
     }
 }

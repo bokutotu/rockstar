@@ -43,6 +43,7 @@ mod window;
 use focus::FocusTarget;
 use items::OpenItem;
 pub(crate) use items::WipeMode;
+pub(crate) use resume::default_session_lister;
 pub(crate) use window::WorkspaceWindow;
 
 pub(crate) type AgentConnector = Arc<
@@ -52,6 +53,17 @@ pub(crate) type AgentConnector = Arc<
             &crate::devshell::WorkspaceEnv,
             ChatStart,
         ) -> Result<OpenedChat, AgentError>
+        + Send
+        + Sync,
+>;
+
+pub(crate) type SessionLister = Arc<
+    dyn Fn(
+            AgentKind,
+            PathBuf,
+            Arc<crate::devshell::WorkspaceEnv>,
+            &mut App,
+        ) -> gpui_kit::Task<anyhow::Result<Vec<crate::agent::SavedSession>>>
         + Send
         + Sync,
 >;
@@ -70,6 +82,7 @@ pub(crate) struct Tab {
     active: usize,
     dock: Entity<DockArea>,
     connect: AgentConnector,
+    list_sessions: SessionLister,
     tree: Option<Entity<FileTree>>,
     tree_visible: bool,
     pending: String,
@@ -92,6 +105,7 @@ impl Tab {
         root: PathBuf,
         devshell: Arc<crate::devshell::WorkspaceEnv>,
         connect: AgentConnector,
+        list_sessions: SessionLister,
         watches: Entity<crate::file_watch::FileWatches>,
         vim: Entity<crate::file_view::VimSharedState>,
         window: &mut Window,
@@ -119,6 +133,7 @@ impl Tab {
             active: 0,
             dock,
             connect,
+            list_sessions,
             tree: None,
             tree_visible: false,
             pending: String::new(),

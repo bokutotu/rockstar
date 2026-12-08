@@ -4,6 +4,7 @@ use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, Keystroke, ParentElement as _, Render, Role,
     StatefulInteractiveElement as _, Styled as _, Task, Window,
+    base::TestSupportExt as _,
     component::{
         ActiveTheme as _, WindowExt as _,
         input::{Enter, Input, InputEvent, InputState, Redo, Undo},
@@ -432,6 +433,7 @@ impl Render for FileView {
             .id("fileview")
             .role(Role::Group)
             .aria_label(aria_label)
+            .test_support()
             .track_focus(&self.focus)
             .size_full()
             .flex()
@@ -502,7 +504,8 @@ impl Render for FileView {
                     .px_2()
                     .py_1()
                     .bg(cx.theme().muted)
-                    .child(status),
+                    .child(status)
+                    .test_support(),
             )
             .into_any_element()
     }

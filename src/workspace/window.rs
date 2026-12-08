@@ -22,6 +22,7 @@ pub(crate) struct WorkspaceWindow {
     workspaces: Vec<Workspace>,
     active: usize,
     connect: AgentConnector,
+    list_sessions: SessionLister,
     watches: Entity<FileWatches>,
     diff_watches: Entity<DiffWatches>,
     vim: Entity<crate::file_view::VimSharedState>,
@@ -33,6 +34,7 @@ impl WorkspaceWindow {
     pub(crate) fn new(
         root: PathBuf,
         connect: AgentConnector,
+        list_sessions: SessionLister,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -54,6 +56,7 @@ impl WorkspaceWindow {
             workspaces: Vec::new(),
             active: 0,
             connect,
+            list_sessions,
             watches,
             diff_watches,
             vim,
@@ -112,6 +115,7 @@ impl WorkspaceWindow {
                 root,
                 devshell,
                 self.connect.clone(),
+                self.list_sessions.clone(),
                 self.watches.clone(),
                 self.vim.clone(),
                 window,

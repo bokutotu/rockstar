@@ -1,11 +1,22 @@
 //! Shared grammar registration and language detection for editors, diffs, and Markdown.
-use std::{path::Path, sync::LazyLock};
+use std::{
+    path::Path,
+    sync::{LazyLock, OnceLock},
+};
 
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
 
 /// Install all overrides before any editor or Markdown highlighter is created.
 pub(crate) fn init() -> Result<()> {
+    static INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    match INIT.get_or_init(|| init_once().map_err(|error| format!("{error:#}"))) {
+        Ok(()) => Ok(()),
+        Err(message) => anyhow::bail!("{message}"),
+    }
+}
+
+fn init_once() -> Result<()> {
     // Keep the original bundled queries when init is called more than once.
     static CONFIGS: LazyLock<Vec<GrammarConfig>> = LazyLock::new(grammar_configs);
     let registry = LanguageRegistry::singleton();

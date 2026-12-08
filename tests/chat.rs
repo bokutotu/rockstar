@@ -1,0 +1,264 @@
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use gpui_kit::{
+    AppContext as _, Role, ScrollDelta, TestAppContext, point, px,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
+use rockstar::{
+    HeadlessHooks,
+    agent::{self, AgentBackend, AgentEvent, Message, OpenedChat},
+};
+
+fn sample_messages(count: usize, prefix: &str) -> Vec<Message> {
+    (0..count)
+        .map(|i| {
+            let body = if i % 4 == 0 {
+                format!("{prefix} {i}\n\n- item a\n- item b\n- item c")
+            } else {
+                format!("{prefix} {i}")
+            };
+            if i % 2 == 0 {
+                Message::User(body)
+            } else {
+                Message::Assistant(body)
+            }
+        })
+        .collect()
+}
+
+fn hooks_with_chats(
+    chats: Vec<Vec<Message>>,
+) -> (HeadlessHooks, Arc<Mutex<Vec<AgentBackend>>>) {
+    let queue = Arc::new(Mutex::new(chats.into_iter()));
+    let backends = Arc::new(Mutex::new(Vec::new()));
+    let backends_for_hook = backends.clone();
+    let hooks = HeadlessHooks {
+        connect: Arc::new(move |_, _, _| {
+            let messages = queue
+                .lock()
+                .unwrap()
+                .next()
+                .expect("unexpected extra chat connection");
+            let (agent, backend) = agent::channel();
+            backends_for_hook.lock().unwrap().push(backend);
+            Ok(OpenedChat { agent, messages })
+        }),
+        ..HeadlessHooks::default()
+    };
+    (hooks, backends)
+}
+
+#[gpui_kit::test]
+fn long_chat_virtualizes_and_navigates(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("chat-nav");
+    let count = 180;
+    let messages = sample_messages(count, "turn");
+    let first_markdown = match &messages[0] {
+        Message::User(text) | Message::Assistant(text) => text.clone(),
+    };
+    let second_markdown = match &messages[1] {
+        Message::User(text) | Message::Assistant(text) => text.clone(),
+    };
+
+    let (hooks, _backends) = hooks_with_chats(vec![messages]);
+    let window = common::open_app_sized(&ws.dir, hooks, 640., 480., cx);
+    common::run_command(window, "pi", cx);
+
+    // Opens at the latest message without mounting the entire history.
+    cx.update_window(window, |_, window, _| {
+        let mounted = window.find_all_by_role(Role::Article);
+        assert!(
+            mounted.len() < 40,
+            "expected virtualized subset of {count} messages, got {}",
+            mounted.len()
+        );
+        assert!(window.find(("message", count - 1)).visible());
+        assert!(window.try_find(("message", 0usize)).is_none());
+    })
+    .unwrap();
+
+    // Jump to top (gg) and yank (yy) the first message's original Markdown.
+    common::input(window, "gg", cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find(("message", 0usize)).visible());
+        assert!(window.try_find(("message", count - 1)).is_none());
+    })
+    .unwrap();
+    common::input(window, "yy", cx);
+    cx.update(|cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(first_markdown)
+        );
+    });
+
+    // Step forward one message (j), yank (yy), then scroll down with Ctrl+d and wheel.
+    common::input(window, "j", cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find(("message", 1usize)).visible());
+    })
+    .unwrap();
+    common::input(window, "yy", cx);
+    cx.update(|cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(second_markdown)
+        );
+    });
+
+    let before_scroll_y = cx
+        .update_window(window, |_, window, _| {
+            window.find(("message", 1usize)).bounds().top()
+        })
+        .unwrap();
+    common::press(window, "ctrl-d", cx);
+    let after_key_y = cx
+        .update_window(window, |_, window, _| {
+            window
+                .try_find(("message", 1usize))
+                .map(|snapshot| snapshot.bounds().top())
+        })
+        .unwrap();
+    assert!(
+        after_key_y.is_none_or(|y| y < before_scroll_y),
+        "ctrl-d should scroll content upward: before={before_scroll_y:?}, after={after_key_y:?}"
+    );
+
+    common::scroll(
+        window,
+        "conversation",
+        ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        cx,
+    );
+
+    // Jump back to the bottom (G).
+    common::input(window, "G", cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find(("message", count - 1)).visible());
+        assert!(window.try_find(("message", 0usize)).is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn streaming_and_history_updates_respect_follow_state(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("chat-stream");
+    let initial = 100;
+    let reset_count = 120;
+    let (hooks, backends) = hooks_with_chats(vec![
+        sample_messages(initial, "msg"),
+        sample_messages(reset_count, "resumed"),
+    ]);
+    let window = common::open_app_sized(&ws.dir, hooks, 640., 480., cx);
+    common::run_command(window, "pi", cx);
+
+    let events = backends.lock().unwrap()[0].events.clone();
+
+    // While following the latest message, a growing streamed reply stays in view.
+    events.try_send(AgentEvent::AssistantStarted).unwrap();
+    let mut full = String::new();
+    for line in 0..8 {
+        let chunk = format!("streamed line {line}\n\n");
+        full.push_str(&chunk);
+        events
+            .try_send(AgentEvent::AssistantTextDelta(chunk))
+            .unwrap();
+        common::settle(window, cx);
+    }
+    events.try_send(AgentEvent::AssistantFinished(full)).unwrap();
+    common::settle(window, cx);
+    let streamed_index = initial;
+    cx.update_window(window, |_, window, _| {
+        let viewport = window.find("conversation").bounds();
+        let streamed = window.find(("message", streamed_index));
+        assert!(streamed.visible());
+        assert!(
+            streamed.bounds().bottom() <= viewport.bottom() + px(1.),
+            "streamed reply bottom {:?} fell below viewport bottom {:?}",
+            streamed.bounds().bottom(),
+            viewport.bottom()
+        );
+    })
+    .unwrap();
+
+    // Wheel-scrolling upward pauses following so new messages do not yank back to bottom.
+    common::scroll(
+        window,
+        "conversation",
+        ScrollDelta::Pixels(point(px(0.), px(600.))),
+        cx,
+    );
+    let anchor_index = cx
+        .update_window(window, |_, window, _| {
+            assert!(
+                window
+                    .try_find(("message", streamed_index))
+                    .is_none_or(|m| !m.visible()),
+                "scrolling up should move the latest message out of view"
+            );
+            let visible = window
+                .find_all_by_role(Role::Article)
+                .into_iter()
+                .find(|m| m.visible())
+                .expect("a message should remain visible after scrolling up");
+            visible.path().last().cloned().unwrap()
+        })
+        .unwrap();
+
+    events
+        .try_send(AgentEvent::UserMessage("later question".into()))
+        .unwrap();
+    events.try_send(AgentEvent::AssistantStarted).unwrap();
+    events
+        .try_send(AgentEvent::AssistantTextDelta("later answer".into()))
+        .unwrap();
+    events
+        .try_send(AgentEvent::AssistantFinished("later answer".into()))
+        .unwrap();
+    common::settle(window, cx);
+    let latest_index = streamed_index + 2;
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find(anchor_index.clone()).visible());
+        assert!(
+            window
+                .try_find(("message", latest_index))
+                .is_none_or(|m| !m.visible()),
+            "incoming messages must not override a paused scroll position"
+        );
+    })
+    .unwrap();
+
+    // Entering Insert mode (i) focuses the composer, resumes following, and reveals the newest message.
+    common::input(window, "i", cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find(("message", latest_index)).visible());
+    })
+    .unwrap();
+    common::press(window, "escape", cx);
+
+    // Removing an empty assistant message and resetting the session via :new stay consistent.
+    events.try_send(AgentEvent::AssistantStarted).unwrap();
+    events
+        .try_send(AgentEvent::AssistantTextDelta("ephemeral".into()))
+        .unwrap();
+    common::settle(window, cx);
+    events
+        .try_send(AgentEvent::AssistantFinished(String::new()))
+        .unwrap();
+    common::settle(window, cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find(("message", latest_index + 1)).is_none());
+        assert!(window.find(("message", latest_index)).visible());
+    })
+    .unwrap();
+
+    common::run_command(window, "new", cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find_all_by_role(Role::Article).len() < 40);
+        assert!(window.find(("message", reset_count - 1)).visible());
+        assert!(window.try_find(("message", 0usize)).is_none());
+    })
+    .unwrap();
+}

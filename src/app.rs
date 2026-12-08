@@ -8,17 +8,18 @@ use gpui_kit::{
 use crate::{
     command_palette,
     instance::IncomingRequest,
-    workspace::{AgentConnector, WorkspaceWindow},
+    workspace::{AgentConnector, SessionLister, WorkspaceWindow},
 };
 
 pub(crate) fn open_dock_window(
     options: WindowOptions,
     root: PathBuf,
     connect: AgentConnector,
+    list_sessions: SessionLister,
     cx: &mut App,
 ) -> gpui_kit::Result<(AnyWindowHandle, Entity<WorkspaceWindow>)> {
     let (handle, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| WorkspaceWindow::new(root, connect, window, cx))
+        cx.new(|cx| WorkspaceWindow::new(root, connect, list_sessions, window, cx))
     })?;
     handle.update(cx, |_, window, cx| {
         Root::update(window, cx, |root, _, cx| {

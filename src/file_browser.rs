@@ -10,7 +10,7 @@ use gpui_kit::{
     MouseButton, ParentElement as _, Pixels, Render, Role, ScrollStrategy,
     StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, WeakEntity,
     Window,
-    base::{Disableable as _, ElementExt as _},
+    base::{Disableable as _, ElementExt as _, TestSupportExt as _},
     component::{
         ActiveTheme as _, Sizable as _, WindowExt as _,
         button::Button,
@@ -173,18 +173,23 @@ impl Render for FileFinder {
                 cx.stop_propagation();
             }))
             .child(Input::new(&self.input).aria_label("File query"))
-            .child(
+            .child({
+                let status: String = if self.loading {
+                    "Scanning…".into()
+                } else {
+                    format!(
+                        "{} matches · Enter to open · Esc to cancel",
+                        self.matches.len()
+                    )
+                };
                 div()
+                    .id("file-finder-status")
+                    .role(Role::Status)
+                    .aria_label(status.clone())
                     .text_color(cx.theme().muted_foreground)
-                    .child(if self.loading {
-                        "Scanning…".into()
-                    } else {
-                        format!(
-                            "{} matches · Enter to open · Esc to cancel",
-                            self.matches.len()
-                        )
-                    }),
-            )
+                    .child(status)
+                    .test_support()
+            })
             .when(!self.loading && self.matches.is_empty(), |this| {
                 this.child(div().child("No matching files"))
             })
@@ -200,6 +205,7 @@ impl Render for FileFinder {
                             .role(Role::ListBoxOption)
                             .aria_label(path.clone())
                             .aria_selected(index == self.selected)
+                            .test_support()
                             .px_2()
                             .py_1()
                             .rounded_sm()

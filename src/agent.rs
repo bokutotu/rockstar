@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 pub type AgentError = anyhow::Error;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum AgentKind {
+pub enum AgentKind {
     #[default]
     Pi,
     Agy,
@@ -14,9 +14,9 @@ pub(crate) enum AgentKind {
 }
 
 impl AgentKind {
-    pub(crate) const ALL: [Self; 3] = [Self::Pi, Self::Agy, Self::Codex];
+    pub const ALL: [Self; 3] = [Self::Pi, Self::Agy, Self::Codex];
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Pi => "pi",
             Self::Agy => "agy",
@@ -41,14 +41,14 @@ impl AgentKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ResumeTarget {
+pub enum ResumeTarget {
     Pi(PathBuf),
     Agy(String),
     Codex(String),
 }
 
 impl ResumeTarget {
-    pub(crate) fn kind(&self) -> AgentKind {
+    pub fn kind(&self) -> AgentKind {
         match self {
             Self::Pi(_) => AgentKind::Pi,
             Self::Agy(_) => AgentKind::Agy,
@@ -58,7 +58,7 @@ impl ResumeTarget {
 }
 
 /// A saved conversation offered by the resume picker.
-pub(crate) struct SavedSession {
+pub struct SavedSession {
     pub target: ResumeTarget,
     pub detail: String,
     pub title: String,
@@ -66,19 +66,19 @@ pub(crate) struct SavedSession {
 }
 
 impl SavedSession {
-    pub(crate) fn kind(&self) -> AgentKind {
+    pub fn kind(&self) -> AgentKind {
         self.target.kind()
     }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum ChatStart {
+pub enum ChatStart {
     New,
     Resume(ResumeTarget),
 }
 
 /// A connection whose initial history has been loaded successfully.
-pub(crate) struct OpenedChat {
+pub struct OpenedChat {
     pub agent: Agent,
     pub messages: Vec<Message>,
 }
@@ -128,12 +128,12 @@ pub struct Agent {
     results: Option<Receiver<AgentEvent>>,
 }
 
-pub(crate) struct AgentBackend {
+pub struct AgentBackend {
     pub commands: Receiver<AgentCommand>,
     pub events: Sender<AgentEvent>,
 }
 
-pub(crate) fn channel() -> (Agent, AgentBackend) {
+pub fn channel() -> (Agent, AgentBackend) {
     let (command_sender, commands) = async_channel::unbounded();
     let (result_sender, results) = async_channel::unbounded();
     (
