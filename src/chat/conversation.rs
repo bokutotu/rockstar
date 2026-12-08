@@ -204,7 +204,7 @@ impl ConversationView {
         cx.notify();
     }
 
-    pub(super) fn follow_latest(&mut self, cx: &mut Context<Self>) {
+    fn follow_latest(&mut self, cx: &mut Context<Self>) {
         self.current = None;
         self.pending_scroll = Some(ScrollTarget::End);
         cx.notify();

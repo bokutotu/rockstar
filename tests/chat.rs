@@ -3,7 +3,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
-    AppContext as _, Role, ScrollDelta, TestAppContext, point, px,
+    AnyWindowHandle, AppContext as _, ElementId, Pixels, Role, ScrollDelta, TestAppContext, point, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use rockstar::{
@@ -48,6 +48,129 @@ fn hooks_with_chats(
         ..HeadlessHooks::default()
     };
     (hooks, backends)
+}
+
+const HISTORY_LEN: usize = 40;
+
+struct ScrolledChat {
+    _workspace: common::TempWorkspace,
+    window: AnyWindowHandle,
+    backend: AgentBackend,
+    anchor: ElementId,
+    anchor_y: Pixels,
+}
+
+impl ScrolledChat {
+    fn open(cx: &mut TestAppContext) -> Self {
+        let workspace = common::TempWorkspace::new("chat-input");
+        let (hooks, backends) = hooks_with_chats(vec![sample_messages(HISTORY_LEN, "msg")]);
+        let window = common::open_app_sized(&workspace.dir, hooks, 640., 480., cx);
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .unwrap();
+        common::settle(window, cx);
+        common::run_command(window, "pi", cx);
+        common::scroll(
+            window,
+            "conversation",
+            ScrollDelta::Pixels(point(px(0.), px(600.))),
+            cx,
+        );
+        let (anchor, anchor_y) = cx
+            .update_window(window, |_, window, _| {
+                assert!(
+                    window
+                        .try_find(("message", HISTORY_LEN - 1))
+                        .is_none_or(|m| !m.visible())
+                );
+                let message = window
+                    .find_all_by_role(Role::Article)
+                    .into_iter()
+                    .find(|m| m.visible())
+                    .expect("visible history message");
+                (
+                    message.path().last().unwrap().clone(),
+                    message.bounds().top(),
+                )
+            })
+            .unwrap();
+        let backend = backends.lock().unwrap().pop().unwrap();
+        Self {
+            _workspace: workspace,
+            window,
+            backend,
+            anchor,
+            anchor_y,
+        }
+    }
+
+    fn assert_can_type_at_reading_position(&self, cx: &mut TestAppContext) {
+        common::input(self.window, "draft", cx);
+        cx.update_window(self.window, |_, window, _| {
+            assert_eq!(window.find("input-state").value(), Some("draft"));
+            assert_eq!(
+                window
+                    .try_find(self.anchor.clone())
+                    .map(|m| m.bounds().top()),
+                Some(self.anchor_y),
+                "entering the composer moved the reading position"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn clicking_composer_starts_input_at_reading_position(cx: &mut TestAppContext) {
+    let chat = ScrolledChat::open(cx);
+    cx.update_window(chat.window, |_, window, cx| window.click("input-state", cx))
+        .unwrap();
+    common::settle(chat.window, cx);
+    chat.assert_can_type_at_reading_position(cx);
+}
+
+#[gpui_kit::test]
+fn lowercase_i_starts_input_at_reading_position(cx: &mut TestAppContext) {
+    let chat = ScrolledChat::open(cx);
+    common::input(chat.window, "i", cx);
+    chat.assert_can_type_at_reading_position(cx);
+}
+
+#[gpui_kit::test]
+fn uppercase_i_starts_input_at_latest_message(cx: &mut TestAppContext) {
+    let chat = ScrolledChat::open(cx);
+    common::input(chat.window, "I", cx);
+    common::input(chat.window, "draft", cx);
+    cx.update_window(chat.window, |_, window, _| {
+        assert_eq!(window.find("input-state").value(), Some("draft"));
+        assert!(
+            window
+                .try_find(("message", HISTORY_LEN - 1))
+                .is_some_and(|m| m.visible())
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn uppercase_i_resumes_following_new_messages(cx: &mut TestAppContext) {
+    let chat = ScrolledChat::open(cx);
+    common::input(chat.window, "I", cx);
+    // Taller than the viewport so a single jump before the append cannot pass.
+    chat.backend
+        .events
+        .try_send(AgentEvent::UserMessage("new paragraph\n\n".repeat(20)))
+        .unwrap();
+    common::settle(chat.window, cx);
+    cx.update_window(chat.window, |_, window, _| {
+        let viewport = window.find("conversation").bounds();
+        assert!(
+            window
+                .try_find(("message", HISTORY_LEN))
+                .is_some_and(|m| m.visible() && m.bounds().bottom() <= viewport.bottom() + px(1.)),
+            "the end of the new message should be visible"
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -230,13 +353,8 @@ fn streaming_and_history_updates_respect_follow_state(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    // Entering Insert mode (i) focuses the composer, resumes following, and reveals the newest message.
-    common::input(window, "i", cx);
-    cx.update_window(window, |_, window, _| {
-        assert!(window.find(("message", latest_index)).visible());
-    })
-    .unwrap();
-    common::press(window, "escape", cx);
+    // Resume following before exercising removal and reset.
+    common::input(window, "G", cx);
 
     // Removing an empty assistant message and resetting the session via :new stay consistent.
     events.try_send(AgentEvent::AssistantStarted).unwrap();

@@ -1255,6 +1255,13 @@ impl Tab {
                 cx.set_global(Mode::CommandPalette);
                 return true;
             }
+            if plain_ch == Some('I')
+                && let Some(chat) = self.panes[self.active].read(cx).chat()
+            {
+                chat.update(cx, |chat, cx| chat.scroll_to_edge(true, cx));
+                cx.set_global(Mode::Insert);
+                return true;
+            }
             if matches!(plain_ch, Some('j' | 'k' | 'y'))
                 && let Some(chat) = self.panes[self.active].read(cx).chat()
             {

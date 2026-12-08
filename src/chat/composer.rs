@@ -34,7 +34,7 @@ fn input_hint(mode: Mode, kind: AgentKind) -> SharedString {
     if mode == Mode::Insert {
         format!("Ask {}… · Ctrl+g stop", kind.name()).into()
     } else {
-        "NORMAL — gg first · G latest · Ctrl+U/D half page · Ctrl+B/F page · j/k messages · yy copy · i type · Ctrl+g stop · : commands".into()
+        "NORMAL — gg first · G latest · Ctrl+U/D half page · Ctrl+B/F page · j/k messages · yy copy · i type here · I type at latest · Ctrl+g stop · : commands".into()
     }
 }
 

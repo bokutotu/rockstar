@@ -74,7 +74,6 @@ impl ChatPane {
     }
 
     pub(crate) fn focus_input(&self, window: &mut Window, cx: &mut App) {
-        self.conversation.update(cx, |view, cx| view.follow_latest(cx));
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
