@@ -1,12 +1,10 @@
 //! Git decorations are computed off the UI thread, relative to the tree root.
+use crate::git_cmd;
 use anyhow::{Context as _, Result, ensure};
 use notify::{Event, EventKind};
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsString,
-    os::unix::ffi::OsStringExt as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,48 +57,14 @@ impl GitStatus {
     }
 }
 
-fn git(root: &Path) -> Command {
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args(["--no-pager", "--literal-pathspecs", "-c", "color.ui=false"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null());
-    for name in [
-        "GIT_DIR",
-        "GIT_COMMON_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_PREFIX",
-    ] {
-        command.env_remove(name);
-    }
-    command
-}
-
 fn checked(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = git(root).args(args).output()?;
-    ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output.stdout)
-}
-
-fn optional(root: &Path, args: &[&str]) -> Option<String> {
-    let output = git(root).args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    git_cmd::checked(git_cmd::git(root).args(args))
 }
 
 fn nul_paths(data: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
     data.split(|b| *b == 0)
         .filter(|path| !path.is_empty())
-        .map(|path| PathBuf::from(OsString::from_vec(path.to_vec())))
+        .map(git_cmd::bytes_to_path)
 }
 
 fn status_paths(data: &[u8]) -> Result<Vec<PathBuf>> {
@@ -113,13 +77,13 @@ fn status_paths(data: &[u8]) -> Result<Vec<PathBuf>> {
             record.len() > 3 && record[2] == b' ',
             "Invalid git status record"
         );
-        paths.push(PathBuf::from(OsString::from_vec(record[3..].to_vec())));
+        paths.push(git_cmd::bytes_to_path(&record[3..]));
         if record[..2]
             .iter()
             .any(|status| matches!(status, b'R' | b'C'))
         {
             let source = fields.next().context("Missing git rename source")?;
-            paths.push(PathBuf::from(OsString::from_vec(source.to_vec())));
+            paths.push(git_cmd::bytes_to_path(source));
         }
     }
     Ok(paths)
@@ -138,24 +102,94 @@ fn watch_refs(directory: PathBuf, targets: &mut HashSet<PathBuf>) {
     }
 }
 
-pub(super) fn load(root: &Path) -> Result<GitStatus> {
-    let output = git(root).args(["rev-parse", "--show-toplevel"]).output()?;
-    if !output.status.success() {
-        return Ok(GitStatus::default());
+const DEFAULT_BASE_REFS: &[&str] = &[
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/upstream/HEAD",
+    "refs/heads/main",
+    "refs/heads/master",
+    "refs/heads/trunk",
+    "refs/remotes/origin/main",
+    "refs/remotes/origin/master",
+];
+
+fn default_base_candidates(repository: &Path) -> Vec<(String, String)> {
+    let Ok(data) = checked(
+        repository,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(symref)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/upstream/HEAD",
+            "refs/heads/main",
+            "refs/heads/master",
+            "refs/heads/trunk",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut found: HashMap<&str, (&str, &str)> = HashMap::new();
+    for line in data.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let mut fields = line.split('\0');
+        let (Some(refname), Some(symref), Some(obj_type), Some(obj_oid), Some(peeled_type), Some(peeled_oid)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let commit_oid = if obj_type == "commit" && !obj_oid.is_empty() {
+            obj_oid
+        } else if peeled_type == "commit" && !peeled_oid.is_empty() {
+            peeled_oid
+        } else {
+            continue;
+        };
+        found.insert(refname, (symref, commit_oid));
     }
-    let repository = PathBuf::from(OsString::from_vec(
-        output
-            .stdout
-            .strip_suffix(b"\n")
-            .unwrap_or(&output.stdout)
-            .to_vec(),
-    ));
+    let mut candidates = Vec::new();
+    for &refname in DEFAULT_BASE_REFS {
+        let Some(&(symref, oid)) = found.get(refname) else {
+            continue;
+        };
+        let is_remote_head = matches!(
+            refname,
+            "refs/remotes/origin/HEAD" | "refs/remotes/upstream/HEAD"
+        );
+        if is_remote_head && symref.is_empty() {
+            continue;
+        }
+        let display_ref = if !symref.is_empty() { symref } else { refname };
+        candidates.push((display_ref.to_owned(), oid.to_owned()));
+    }
+    candidates
+}
+
+fn display_base_name(reference: &str) -> String {
+    reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/remotes/"))
+        .unwrap_or(reference)
+        .to_owned()
+}
+
+pub(super) fn load(root: &Path) -> Result<GitStatus> {
+    let Some(repo) = git_cmd::resolve_repo_paths(root, true)? else {
+        return Ok(GitStatus::default());
+    };
+    let repository = repo.worktree;
     let mut status = GitStatus::default();
-    for argument in ["--git-dir", "--git-common-dir"] {
-        let data = checked(root, &["rev-parse", "--path-format=absolute", argument])?;
-        let dir = PathBuf::from(OsString::from_vec(
-            data.strip_suffix(b"\n").unwrap_or(&data).to_vec(),
-        ));
+    for dir in [repo.git_dir, repo.common_dir] {
         status.watch_directories.insert(dir.clone());
         watch_refs(dir.join("refs"), &mut status.watch_directories);
     }
@@ -172,40 +206,12 @@ pub(super) fn load(root: &Path) -> Result<GitStatus> {
     for path in status_paths(&data)? {
         status.mark(root, &repository, path, false);
     }
-    if optional(&repository, &["rev-parse", "--verify", "HEAD"]).is_none() {
+    if !repo.has_head {
         return Ok(status); // A new repository still has staged/untracked decorations.
     }
-    let configured = optional(&repository, &["config", "--get", "rockstar.baseBranch"]);
-    let candidates = if let Some(base) = configured.as_ref() {
-        vec![base.clone()]
-    } else {
-        let mut candidates = Vec::new();
-        for remote in ["origin", "upstream"] {
-            if let Some(base) = optional(
-                &repository,
-                &[
-                    "symbolic-ref",
-                    "--quiet",
-                    &format!("refs/remotes/{remote}/HEAD"),
-                ],
-            ) {
-                candidates.push(base);
-            }
-        }
-        candidates.extend(
-            [
-                "refs/heads/main",
-                "refs/heads/master",
-                "refs/heads/trunk",
-                "refs/remotes/origin/main",
-                "refs/remotes/origin/master",
-            ]
-            .map(str::to_owned),
-        );
-        candidates
-    };
-    for base in candidates {
-        let Some(oid) = optional(
+    let configured = git_cmd::optional(&repository, &["config", "--get", "rockstar.baseBranch"]);
+    let candidates: Vec<(String, String)> = if let Some(base) = configured.as_ref() {
+        git_cmd::optional(
             &repository,
             &[
                 "rev-parse",
@@ -213,10 +219,15 @@ pub(super) fn load(root: &Path) -> Result<GitStatus> {
                 "--end-of-options",
                 &format!("{base}^{{commit}}"),
             ],
-        ) else {
-            continue;
-        };
-        let Some(merge_base) = optional(&repository, &["merge-base", "HEAD", &oid]) else {
+        )
+        .into_iter()
+        .map(|oid| (base.clone(), oid))
+        .collect()
+    } else {
+        default_base_candidates(&repository)
+    };
+    for (base, oid) in candidates {
+        let Some(merge_base) = git_cmd::optional(&repository, &["merge-base", "HEAD", &oid]) else {
             continue;
         };
         let data = checked(
@@ -236,12 +247,7 @@ pub(super) fn load(root: &Path) -> Result<GitStatus> {
         for path in nul_paths(&data) {
             status.mark(root, &repository, path, true);
         }
-        status.base = Some(
-            base.strip_prefix("refs/heads/")
-                .or_else(|| base.strip_prefix("refs/remotes/"))
-                .unwrap_or(&base)
-                .to_owned(),
-        );
+        status.base = Some(display_base_name(&base));
         return Ok(status);
     }
     if let Some(base) = configured {

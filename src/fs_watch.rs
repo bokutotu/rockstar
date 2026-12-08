@@ -2,8 +2,9 @@
 //! All filesystem access and backend calls run on the worker, never the UI thread.
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -12,6 +13,13 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+pub(crate) type DirIdentity = (u64, u64);
+
+pub(crate) fn dir_identity(path: &Path) -> std::io::Result<DirIdentity> {
+    let meta = fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
 
 const EVENT_CAPACITY: usize = 256;
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -96,7 +104,7 @@ struct Worker {
     overflow: Arc<AtomicBool>,
     updates: async_channel::Sender<WatchUpdate>,
     targets: HashSet<PathBuf>,
-    registered: HashSet<PathBuf>,
+    registered: HashMap<PathBuf, DirIdentity>,
     watcher: Option<RecommendedWatcher>,
     degraded: bool,
     rescan_pending: bool,
@@ -114,7 +122,7 @@ fn run_worker(
         overflow: Arc::new(AtomicBool::new(false)),
         updates,
         targets: HashSet::new(),
-        registered: HashSet::new(),
+        registered: HashMap::new(),
         watcher: None,
         degraded: false,
         rescan_pending: false,
@@ -155,11 +163,15 @@ fn run_worker(
                     }
                 }
                 Command::Recheck => {
-                    // Rebuild even if paths are unchanged: a missed replacement can
-                    // leave the backend watching the old inode at the same path.
-                    sync = true;
-                    reset = true;
-                    worker.rescan_pending = true;
+                    // Reuse the healthy watcher when every target still resolves to
+                    // the exact same watched directory path and (dev, ino). Only
+                    // rebuild and trigger a worker rescan if coverage degraded or an
+                    // inode/path changed.
+                    if !worker.targets.is_empty() && !worker.registrations_healthy() {
+                        sync = true;
+                        reset = true;
+                        worker.rescan_pending = true;
+                    }
                 }
                 Command::Event(event) => {
                     worker.queued_events.fetch_sub(1, Ordering::Relaxed);
@@ -220,7 +232,7 @@ impl Worker {
         let invalidated = removed
             && event.paths.iter().any(|path| {
                 self.registered
-                    .iter()
+                    .keys()
                     .any(|directory| directory.starts_with(path))
             });
         // A watch on a surviving ancestor must move back down as missing
@@ -241,6 +253,23 @@ impl Worker {
             self.rescan_pending = true;
         }
         (sync, invalidated)
+    }
+
+    fn registrations_healthy(&self) -> bool {
+        if self.degraded || self.watcher.is_none() {
+            return false;
+        }
+        let mut desired = HashMap::with_capacity(self.targets.len());
+        for path in &self.targets {
+            let Ok(directory) = existing_directory(path) else {
+                return false;
+            };
+            let Ok(id) = dir_identity(&directory) else {
+                return false;
+            };
+            desired.insert(directory, id);
+        }
+        desired == self.registered
     }
 
     fn sync(&mut self, reset: bool) {
@@ -299,23 +328,48 @@ impl Worker {
             }
         }
         if let Some(watcher) = &mut self.watcher {
-            for path in self.registered.difference(&desired) {
-                if let Err(failure) = watcher.unwatch(path)
+            let stale: Vec<PathBuf> = self
+                .registered
+                .iter()
+                .filter(|(path, id)| {
+                    !desired.contains(*path)
+                        || dir_identity(path).ok().as_ref() != Some(*id)
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in stale {
+                if let Err(failure) = watcher.unwatch(&path)
                     && !matches!(failure.kind, notify::ErrorKind::WatchNotFound)
                 {
                     error = Some(format!("{}: {failure}", path.display()));
                 }
+                self.registered.remove(&path);
                 self.rescan_pending = true;
             }
-            self.registered.retain(|path| desired.contains(path));
             for path in desired
-                .difference(&self.registered)
+                .iter()
+                .filter(|path| !self.registered.contains_key(*path))
                 .cloned()
                 .collect::<Vec<_>>()
             {
+                let before = dir_identity(&path);
                 match watcher.watch(&path, RecursiveMode::NonRecursive) {
                     Ok(()) => {
-                        self.registered.insert(path);
+                        let after = dir_identity(&path);
+                        match (before, after) {
+                            (Ok(a), Ok(b)) if a == b => {
+                                self.registered.insert(path, b);
+                            }
+                            _ => {
+                                // Directory was replaced concurrently during watch();
+                                // drop the stale registration and mark degraded to retry.
+                                let _ = watcher.unwatch(&path);
+                                error = Some(format!(
+                                    "{}: directory changed during watch registration",
+                                    path.display()
+                                ));
+                            }
+                        }
                         // Close the read/traversal-to-registration gap.
                         self.rescan_pending = true;
                     }

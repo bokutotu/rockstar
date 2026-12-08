@@ -12,6 +12,7 @@ mod file_search;
 mod file_view;
 mod file_watch;
 mod fs_watch;
+mod git_cmd;
 mod input_shortcuts;
 mod instance;
 mod keymap;

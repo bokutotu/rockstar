@@ -1,7 +1,7 @@
 //! A tree built only from changed paths, including paths absent from the worktree.
 use super::model::{DiffEntry, DiffSection};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -125,7 +125,7 @@ pub(super) struct DiffTree {
     items: Vec<TreeItem>,
     visible: Vec<usize>,
     // New sections/folders start expanded. Each comparison has its own state.
-    collapsed: BTreeSet<(DiffSection, PathBuf)>,
+    collapsed: BTreeMap<DiffSection, BTreeSet<PathBuf>>,
     pub(super) selected: usize,
 }
 
@@ -157,11 +157,29 @@ impl DiffTree {
         self.items.iter().find_map(TreeItem::entry)
     }
 
+    fn is_collapsed(&self, section: DiffSection, path: &Path) -> bool {
+        self.collapsed
+            .get(&section)
+            .is_some_and(|paths| paths.contains(path))
+    }
+
+    fn collapse(&mut self, section: DiffSection, path: PathBuf) {
+        self.collapsed.entry(section).or_default().insert(path);
+    }
+
+    fn uncollapse(&mut self, section: DiffSection, path: &Path) -> bool {
+        let Some(paths) = self.collapsed.get_mut(&section) else {
+            return false;
+        };
+        let removed = paths.remove(path);
+        if paths.is_empty() {
+            self.collapsed.remove(&section);
+        }
+        removed
+    }
+
     pub(super) fn is_expanded(&self, item: &TreeItem) -> bool {
-        item.is_folder()
-            && !self
-                .collapsed
-                .contains(&(item.section(), item.path().to_path_buf()))
+        item.is_folder() && !self.is_collapsed(item.section(), item.path())
     }
 
     pub(super) fn refresh(&mut self, entries: &[DiffEntry]) {
@@ -170,13 +188,18 @@ impl DiffTree {
             .get(self.selected)
             .map(|&i| self.items[i].clone());
         self.items = build_tree(entries);
-        let folders = self
-            .items
-            .iter()
-            .filter(|item| item.is_folder())
-            .map(|item| (item.section(), item.path().to_path_buf()))
-            .collect::<BTreeSet<_>>();
-        self.collapsed.retain(|key| folders.contains(key));
+        if !self.collapsed.is_empty() {
+            let folders: BTreeSet<(DiffSection, &Path)> = self
+                .items
+                .iter()
+                .filter(|item| item.is_folder())
+                .map(|item| (item.section(), item.path()))
+                .collect();
+            self.collapsed.retain(|&section, paths| {
+                paths.retain(|path| folders.contains(&(section, path.as_path())));
+                !paths.is_empty()
+            });
+        }
         self.rebuild(selected.as_ref());
     }
 
@@ -186,9 +209,11 @@ impl DiffTree {
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
-                let hidden = item.path().ancestors().skip(1).any(|parent| {
-                    self.collapsed
-                        .contains(&(item.section(), parent.to_path_buf()))
+                let hidden = self.collapsed.get(&item.section()).is_some_and(|paths| {
+                    item.path()
+                        .ancestors()
+                        .skip(1)
+                        .any(|parent| paths.contains(parent))
                 });
                 (!hidden).then_some(i)
             })
@@ -219,17 +244,13 @@ impl DiffTree {
                 return item.entry().cloned();
             }
             TreeAction::Open => {
-                let key = (item.section(), item.path().to_path_buf());
-                if !self.collapsed.remove(&key) {
-                    self.collapsed.insert(key);
+                if !self.uncollapse(item.section(), item.path()) {
+                    self.collapse(item.section(), item.path().to_path_buf());
                 }
                 self.rebuild(Some(&item));
             }
             TreeAction::Expand => {
-                if self
-                    .collapsed
-                    .remove(&(item.section(), item.path().to_path_buf()))
-                {
+                if self.uncollapse(item.section(), item.path()) {
                     self.rebuild(Some(&item));
                 } else if self.selected + 1 < self.len()
                     && self.item(self.selected + 1).depth() > item.depth()
@@ -239,8 +260,7 @@ impl DiffTree {
             }
             TreeAction::Collapse => {
                 if self.is_expanded(&item) {
-                    self.collapsed
-                        .insert((item.section(), item.path().to_path_buf()));
+                    self.collapse(item.section(), item.path().to_path_buf());
                     self.rebuild(Some(&item));
                 } else if let Some(parent) = item.path().parent() {
                     if let Some(index) = self.visible.iter().position(|&i| {

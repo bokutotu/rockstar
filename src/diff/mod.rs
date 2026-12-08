@@ -8,17 +8,20 @@ mod tree;
 mod view;
 mod watch;
 
-pub(crate) use git::resolve_watch_target;
 pub(crate) use model::DiffSnapshot;
 pub(crate) use model::{DiffRequest, IndexAction, LocalFilter};
 pub(crate) use view::DiffView;
 pub(crate) use watch::DiffWatches;
 
 use anyhow::{Result, ensure};
-use gpui_kit::{AppContext as _, Context, EntityId, Window, component::{WindowExt as _, notification::Notification}};
+use gpui_kit::{
+    AppContext as _, Context, EntityId, EventEmitter, Window,
+    component::{WindowExt as _, notification::Notification},
+};
 
 #[derive(Clone)]
 pub(crate) struct ReviewToPi(pub String);
+pub(super) struct DiffSessionBecameVisible;
 use model::DiffEntry;
 use std::{collections::HashSet, path::Path, sync::Arc};
 
@@ -34,13 +37,17 @@ pub(crate) fn opening_size(
     )
 }
 
-pub(crate) fn load(directory: &Path, request: DiffRequest) -> Result<DiffSnapshot> {
-    git::load(directory, request)
+pub(crate) fn load_with_watch_target(
+    directory: &Path,
+    request: DiffRequest,
+) -> Result<(DiffSnapshot, model::RepositoryWatchTarget)> {
+    git::load_with_watch_target(directory, request)
 }
 
 pub(crate) struct DiffSession {
     snapshot: Arc<DiffSnapshot>,
     revision: u64,
+    entries_revision: u64,
     pending: Option<&'static str>,
     error: Option<String>,
     visible_views: HashSet<EntityId>,
@@ -50,11 +57,14 @@ pub(crate) struct DiffSession {
     submitting_review: bool,
 }
 
+impl EventEmitter<DiffSessionBecameVisible> for DiffSession {}
+
 impl DiffSession {
     pub(crate) fn new(snapshot: DiffSnapshot) -> Self {
         Self {
             snapshot: Arc::new(snapshot),
             revision: 0,
+            entries_revision: 0,
             pending: None,
             error: None,
             visible_views: HashSet::new(),
@@ -63,6 +73,10 @@ impl DiffSession {
             next_comment_id: 0,
             submitting_review: false,
         }
+    }
+
+    pub(super) fn is_visible(&self) -> bool {
+        !self.visible_views.is_empty()
     }
 
     pub(crate) fn label(&self) -> String {
@@ -115,8 +129,11 @@ impl DiffSession {
         if visible {
             let first = self.visible_views.is_empty();
             self.visible_views.insert(view);
-            if first && self.needs_refresh {
-                self.refresh(cx);
+            if first {
+                cx.emit(DiffSessionBecameVisible);
+                if self.needs_refresh {
+                    self.refresh(cx);
+                }
             }
         } else if self.visible_views.remove(&view) && self.visible_views.is_empty() {
             self.needs_refresh = true;
@@ -181,6 +198,9 @@ impl DiffSession {
                 this.error = write_error;
                 match result {
                     Ok(snapshot) => {
+                        if this.snapshot.entries != snapshot.entries {
+                            this.entries_revision += 1;
+                        }
                         this.snapshot = Arc::new(snapshot);
                         this.revision += 1;
                     }

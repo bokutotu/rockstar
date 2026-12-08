@@ -41,9 +41,10 @@ impl FileWatches {
             }
         })
         .detach();
-        cx.observe_window_activation(window, |this, window, _| {
+        cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.watch.recheck();
+                this.refresh_all(cx);
             }
         })
         .detach();
@@ -176,6 +177,9 @@ impl FileWatches {
             }) else {
                 return;
             };
+            if buffers.is_empty() {
+                return;
+            }
             let read_path = path.clone();
             let contents = cx
                 .background_spawn(async move {
@@ -184,6 +188,7 @@ impl FileWatches {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let mut again = false;
+                let borrowed = contents.as_deref().map_err(String::as_str);
                 for (weak, version, epoch) in buffers {
                     let Some(buffer) = weak.upgrade() else {
                         continue;
@@ -197,7 +202,7 @@ impl FileWatches {
                         continue;
                     }
                     buffer.update(cx, |buffer, cx| {
-                        buffer.apply_disk_contents(contents.clone().map_err(anyhow::Error::msg), cx)
+                        buffer.apply_disk_contents(borrowed, cx);
                     });
                 }
                 if again {

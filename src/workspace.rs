@@ -1019,7 +1019,8 @@ impl Tab {
         self.tree_visible = !self.tree_visible;
         if self.tree_visible {
             if self.tree.is_none() {
-                let tree = cx.new(|cx| FileTree::new(self.root.clone(), window, cx));
+                let visible = self.visible;
+                let tree = cx.new(|cx| FileTree::new(self.root.clone(), visible, window, cx));
                 cx.subscribe_in(&tree, window, |this, _, event: &OpenFile, window, cx| {
                     let pane = this.panes[this.active].entity_id();
                     this.open_file(pane, event.0.clone(), window, cx);
@@ -1032,13 +1033,17 @@ impl Tab {
                 .detach();
                 self.tree = Some(tree);
             } else if let Some(tree) = &self.tree {
-                tree.update(cx, |tree, cx| tree.refresh(cx));
+                let visible = self.visible;
+                tree.update(cx, |tree, cx| tree.set_visible(visible, cx));
             }
             self.tree
                 .as_ref()
                 .unwrap()
                 .update(cx, |tree, cx| tree.focus(window, cx));
         } else {
+            if let Some(tree) = &self.tree {
+                tree.update(cx, |tree, cx| tree.set_visible(false, cx));
+            }
             self.focus_active(window, cx);
         }
         cx.notify();
@@ -1303,6 +1308,10 @@ impl Tab {
     fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.visible = visible;
         self.pending.clear();
+        if let Some(tree) = &self.tree {
+            let tree_visible = visible && self.tree_visible;
+            tree.update(cx, |tree, cx| tree.set_visible(tree_visible, cx));
+        }
         for pane in &self.panes {
             pane.update(cx, |pane, cx| pane.set_content_visible(visible, cx));
         }

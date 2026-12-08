@@ -1,6 +1,7 @@
 //! One OS watch registration per directory, shared by all diff sessions in a window.
 //! Filesystem discovery and backend registration never run on the UI thread.
-use super::{DiffSession, git, model::RepositoryWatchTarget};
+use super::{DiffSession, DiffSessionBecameVisible, git, model::RepositoryWatchTarget};
+use crate::fs_watch::{DirIdentity, dir_identity};
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{
     Context, Entity, EntityId, Task, WeakEntity, Window,
@@ -19,13 +20,33 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncKind {
+    TrackedOnly,
+    Full,
+}
+
+impl SyncKind {
+    fn merge(self, other: Self) -> Self {
+        if matches!(self, Self::Full) || matches!(other, Self::Full) {
+            Self::Full
+        } else {
+            Self::TrackedOnly
+        }
+    }
+}
+
 struct WatchedRepository {
     target: RepositoryWatchTarget,
     sessions: Vec<WeakEntity<DiffSession>>,
+    covered: bool,
+    pending_attach_catchup: bool,
+    pending_activation: bool,
 }
 
 struct WatchCommand {
     targets: Vec<RepositoryWatchTarget>,
+    sync_roots: HashMap<PathBuf, SyncKind>,
     invalidated: HashSet<PathBuf>,
     reset: bool,
 }
@@ -35,6 +56,7 @@ enum Message {
     Registered {
         status: Result<(), String>,
         changed: bool,
+        synced_roots: Vec<PathBuf>,
     },
 }
 
@@ -43,8 +65,8 @@ pub(crate) struct DiffWatches {
     _inert_senders: Option<(async_channel::Sender<Message>, async_channel::Sender<()>)>,
     repositories: HashMap<PathBuf, WatchedRepository>,
     changed: HashSet<PathBuf>,
+    pending_sync: HashMap<PathBuf, SyncKind>,
     invalidated: HashSet<PathBuf>,
-    needs_sync: bool,
     debounce: Option<Task<()>>,
     overflow: Arc<AtomicBool>,
     degraded: bool,
@@ -95,7 +117,12 @@ impl DiffWatches {
                                     this.report_error(error.to_string(), window, cx);
                                     this.restart(cx);
                                 }
-                                Message::Registered { status, changed } => {
+                                Message::Registered {
+                                    status,
+                                    changed,
+                                    synced_roots,
+                                } => {
+                                    let ok = status.is_ok();
                                     match status {
                                         Ok(()) => {
                                             this.degraded = false;
@@ -103,13 +130,39 @@ impl DiffWatches {
                                         }
                                         Err(error) => this.report_error(error, window, cx),
                                     }
-                                    // A second discovery pass closes the traversal/registration
-                                    // gap: a new directory may have appeared before its parent
-                                    // was watched. Once registration is stable, later topology
-                                    // changes are covered by OS events.
                                     if changed {
-                                        this.sync_directories(false);
-                                        this.invalidate_all(cx);
+                                        // A second discovery pass closes the traversal/registration
+                                        // gap for newly covered roots. Hold catch-up invalidation
+                                        // until registration stabilizes so opening performs one
+                                        // coalesced refresh rather than repeated refreshes.
+                                        let mut any = false;
+                                        for root in synced_roots {
+                                            if let Some(repo) = this.repositories.get_mut(&root) {
+                                                repo.covered = false;
+                                                repo.pending_attach_catchup = true;
+                                                this.queue_sync(&root, SyncKind::Full);
+                                                any = true;
+                                            }
+                                        }
+                                        if any {
+                                            this.sync_directories(false);
+                                        }
+                                    } else {
+                                        for root in synced_roots {
+                                            let should_invalidate =
+                                                if let Some(repo) = this.repositories.get_mut(&root)
+                                                {
+                                                    if ok {
+                                                        repo.covered = true;
+                                                    }
+                                                    std::mem::take(&mut repo.pending_attach_catchup)
+                                                } else {
+                                                    false
+                                                };
+                                            if should_invalidate {
+                                                this.invalidate(&root, cx);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -126,8 +179,35 @@ impl DiffWatches {
         })
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && !this.repositories.is_empty() {
+            if !window.is_window_active() || this.repositories.is_empty() {
+                return;
+            }
+            if this.degraded {
                 this.rescan(cx);
+                return;
+            }
+            let mut visible_roots = Vec::new();
+            for (root, repo) in &mut this.repositories {
+                let any_visible = repo
+                    .sessions
+                    .iter()
+                    .filter_map(WeakEntity::upgrade)
+                    .any(|session| session.read(cx).is_visible());
+                if any_visible {
+                    repo.pending_activation = false;
+                    visible_roots.push(root.clone());
+                } else {
+                    repo.pending_activation = true;
+                }
+            }
+            if !visible_roots.is_empty() {
+                for root in &visible_roots {
+                    this.queue_sync(root, SyncKind::Full);
+                }
+                this.sync_directories(false);
+                for root in &visible_roots {
+                    this.invalidate(root, cx);
+                }
             }
         })
         .detach();
@@ -136,13 +216,20 @@ impl DiffWatches {
             _inert_senders: inert_senders,
             repositories: HashMap::new(),
             changed: HashSet::new(),
+            pending_sync: HashMap::new(),
             invalidated: HashSet::new(),
-            needs_sync: false,
             debounce: None,
             overflow,
             degraded: false,
             retry: None,
         }
+    }
+
+    fn queue_sync(&mut self, root: &Path, kind: SyncKind) {
+        self.pending_sync
+            .entry(root.to_path_buf())
+            .and_modify(|existing| *existing = existing.merge(kind))
+            .or_insert(kind);
     }
 
     fn schedule_retry(&mut self, cx: &mut Context<Self>) {
@@ -177,6 +264,9 @@ impl DiffWatches {
                 .or_insert_with(|| WatchedRepository {
                     target: target.clone(),
                     sessions: Vec::new(),
+                    covered: false,
+                    pending_attach_catchup: false,
+                    pending_activation: false,
                 });
         if repository
             .sessions
@@ -185,18 +275,43 @@ impl DiffWatches {
         {
             return;
         }
+        let already_covered = repository.covered && repository.target == target;
         repository.target = target;
         repository.sessions.push(session.downgrade());
+        if !already_covered {
+            repository.covered = false;
+            repository.pending_attach_catchup = true;
+        }
         let owner = cx.entity().downgrade();
+        let release_root = root.clone();
         session.update(cx, |session, cx| {
             cx.on_release(move |_, cx| {
-                let _ = owner.update(cx, |owner, _| owner.detach(&root, id));
+                let _ = owner.update(cx, |owner, _| owner.detach(&release_root, id));
             })
             .detach();
-            // Also close the initial-load gap when this repository was already watched.
-            session.invalidate(cx);
+            // When attaching to an already-covered repository, catch up only this
+            // session without walking directories again.
+            if already_covered {
+                session.invalidate(cx);
+            }
         });
-        self.sync_directories(false);
+        let visible_root = root.clone();
+        cx.subscribe(session, move |this, _, _: &DiffSessionBecameVisible, cx| {
+            let pending = this
+                .repositories
+                .get_mut(&visible_root)
+                .is_some_and(|repo| std::mem::take(&mut repo.pending_activation));
+            if pending {
+                this.queue_sync(&visible_root, SyncKind::Full);
+                this.sync_directories(false);
+                this.invalidate(&visible_root, cx);
+            }
+        })
+        .detach();
+        if !already_covered {
+            self.queue_sync(&root, SyncKind::Full);
+            self.sync_directories(false);
+        }
     }
 
     fn detach(&mut self, root: &Path, id: EntityId) {
@@ -210,6 +325,7 @@ impl DiffWatches {
         }
         self.repositories.remove(root);
         self.changed.remove(root);
+        self.pending_sync.remove(root);
         self.sync_directories(false);
     }
 
@@ -227,11 +343,11 @@ impl DiffWatches {
     }
 
     fn handle_event(&mut self, event: Event, cx: &mut Context<Self>) {
-        if matches!(event.kind, EventKind::Access(_)) {
-            return;
-        }
         if event.need_rescan() || event.paths.is_empty() || matches!(event.kind, EventKind::Other) {
             self.restart(cx);
+            return;
+        }
+        if matches!(event.kind, EventKind::Access(_)) {
             return;
         }
         let topology = matches!(
@@ -243,22 +359,41 @@ impl DiffWatches {
             EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
         );
         let mut relevant = false;
+        let mut sync_updates: Vec<(PathBuf, SyncKind)> = Vec::new();
         for (root, repository) in &self.repositories {
             for path in &event.paths {
+                if repository.target.is_index_path(path) {
+                    // Index writes (e.g. git add/restore) can change tracked paths under
+                    // ignored directories without altering worktree directory topology.
+                    relevant = true;
+                    self.changed.insert(root.clone());
+                    sync_updates.push((root.clone(), SyncKind::TrackedOnly));
+                    continue;
+                }
                 if !repository.target.affects(path) {
                     continue;
                 }
                 relevant = true;
                 self.changed.insert(root.clone());
-                self.needs_sync |= topology
-                    || repository.target.metadata_changed(path)
-                    || path
-                        .file_name()
-                        .is_some_and(|name| name == ".gitignore" || name == ".git");
-                if removed {
-                    self.invalidated.insert(path.clone());
+                let is_metadata = repository.target.metadata_changed(path);
+                let needs_full = if is_metadata {
+                    repository.target.metadata_needs_full_sync(path, topology)
+                } else {
+                    topology
+                        || path
+                            .file_name()
+                            .is_some_and(|name| name == ".gitignore" || name == ".git")
+                };
+                if needs_full {
+                    sync_updates.push((root.clone(), SyncKind::Full));
+                    if removed && !is_metadata {
+                        self.invalidated.insert(path.clone());
+                    }
                 }
             }
+        }
+        for (root, kind) in sync_updates {
+            self.queue_sync(&root, kind);
         }
         if relevant && self.debounce.is_none() {
             // A fixed batching window also makes progress during a continuous stream
@@ -269,7 +404,7 @@ impl DiffWatches {
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.debounce = None;
-                    if this.needs_sync {
+                    if !this.pending_sync.is_empty() {
                         this.sync_directories(false);
                     }
                     for root in std::mem::take(&mut this.changed) {
@@ -297,34 +432,61 @@ impl DiffWatches {
     }
 
     fn sync_directories(&mut self, reset: bool) {
-        self.needs_sync = false;
         if self.repositories.is_empty() {
             self.degraded = false;
             self.retry = None;
+            self.pending_sync.clear();
         }
+        let sync_roots = if reset {
+            self.pending_sync.clear();
+            self.repositories
+                .keys()
+                .map(|root| (root.clone(), SyncKind::Full))
+                .collect()
+        } else {
+            std::mem::take(&mut self.pending_sync)
+        };
         let _ = self.commands.send(WatchCommand {
             targets: self
                 .repositories
                 .values()
                 .map(|repository| repository.target.clone())
                 .collect(),
+            sync_roots,
             invalidated: std::mem::take(&mut self.invalidated),
             reset,
         });
     }
 
     fn rescan(&mut self, cx: &mut Context<Self>) {
+        for root in self.repositories.keys().cloned().collect::<Vec<_>>() {
+            self.queue_sync(&root, SyncKind::Full);
+        }
         self.sync_directories(false);
         self.invalidate_all(cx);
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
+        for repo in self.repositories.values_mut() {
+            repo.covered = false;
+        }
         self.sync_directories(true);
         self.invalidate_all(cx);
     }
 }
 
 impl RepositoryWatchTarget {
+    fn is_index_path(&self, path: &Path) -> bool {
+        [&self.git_dir, &self.common_dir]
+            .into_iter()
+            .any(|directory| {
+                let Ok(relative) = path.strip_prefix(directory) else {
+                    return false;
+                };
+                relative == Path::new("index")
+            })
+    }
+
     fn metadata_changed(&self, path: &Path) -> bool {
         [&self.git_dir, &self.common_dir]
             .into_iter()
@@ -358,6 +520,26 @@ impl RepositoryWatchTarget {
             })
     }
 
+    fn metadata_needs_full_sync(&self, path: &Path, topology: bool) -> bool {
+        [&self.git_dir, &self.common_dir]
+            .into_iter()
+            .any(|directory| {
+                let Ok(relative) = path.strip_prefix(directory) else {
+                    return false;
+                };
+                if relative == Path::new("HEAD")
+                    || relative == Path::new("packed-refs")
+                    || relative == Path::new("shallow")
+                {
+                    return false;
+                }
+                if relative.starts_with("refs") || relative.starts_with("reftable") {
+                    return topology;
+                }
+                true
+            })
+    }
+
     fn affects(&self, path: &Path) -> bool {
         if [&self.worktree, &self.git_dir, &self.common_dir]
             .into_iter()
@@ -379,10 +561,14 @@ impl RepositoryWatchTarget {
     }
 }
 
-fn collect_directories(
-    target: &RepositoryWatchTarget,
-    directories: &mut HashSet<PathBuf>,
-) -> Result<()> {
+struct CachedRepoDirs {
+    target: RepositoryWatchTarget,
+    base_dirs: HashSet<PathBuf>,
+    tracked_dirs: HashSet<PathBuf>,
+}
+
+fn collect_base_directories(target: &RepositoryWatchTarget) -> Result<HashSet<PathBuf>> {
+    let mut directories = HashSet::new();
     // When a root disappears, creation events in its surviving ancestor let us
     // restore the watches. The degraded-mode rescan is a second recovery path.
     for root in [&target.worktree, &target.git_dir, &target.common_dir] {
@@ -397,7 +583,7 @@ fn collect_directories(
             root.display()
         );
         for name in ["refs", "info", "reftable"] {
-            collect_metadata_directories(&root.join(name), directories)?;
+            collect_metadata_directories(&root.join(name), &mut directories)?;
         }
     }
     ensure!(
@@ -422,6 +608,13 @@ fn collect_directories(
         let entry = entry?;
         directories.insert(entry.into_path());
     }
+    Ok(directories)
+}
+
+fn collect_tracked_directories(
+    target: &RepositoryWatchTarget,
+    base_dirs: &HashSet<PathBuf>,
+) -> Result<HashSet<PathBuf>> {
     // Ignored directories may still contain tracked files. Watch their parents
     // too, without walking ignored build outputs or following replaced symlinks.
     let mut tracked_directories = HashSet::new();
@@ -431,21 +624,24 @@ fn collect_directories(
             if parent == target.worktree {
                 break;
             }
-            tracked_directories.insert(parent.to_path_buf());
+            if !base_dirs.contains(parent) {
+                tracked_directories.insert(parent.to_path_buf());
+            }
         }
     }
     let mut tracked_directories = tracked_directories.into_iter().collect::<Vec<_>>();
     tracked_directories.sort(); // parents precede children
+    let mut accepted = HashSet::new();
     for directory in tracked_directories {
         if directory
             .parent()
-            .is_some_and(|parent| directories.contains(parent))
+            .is_some_and(|parent| base_dirs.contains(parent) || accepted.contains(parent))
             && fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir())
         {
-            directories.insert(directory);
+            accepted.insert(directory);
         }
     }
-    Ok(())
+    Ok(accepted)
 }
 
 fn collect_metadata_directories(root: &Path, directories: &mut HashSet<PathBuf>) -> Result<()> {
@@ -475,12 +671,20 @@ fn watch_worker(
     overflow_tx: async_channel::Sender<()>,
 ) {
     let mut watcher: Option<RecommendedWatcher> = None;
-    let mut registered = HashSet::<PathBuf>::new();
+    let mut registered = HashMap::<PathBuf, DirIdentity>::new();
+    let mut cached = HashMap::<PathBuf, CachedRepoDirs>::new();
     while let Ok(mut command) = requests.recv() {
         // If discovery was slow, use the latest set of owners without losing
-        // invalidations for directories that were removed and recreated.
+        // invalidations or sync upgrades for directories that were modified.
         while let Ok(next) = requests.try_recv() {
             command.targets = next.targets;
+            for (root, kind) in next.sync_roots {
+                command
+                    .sync_roots
+                    .entry(root)
+                    .and_modify(|existing| *existing = existing.merge(kind))
+                    .or_insert(kind);
+            }
             command.invalidated.extend(next.invalidated);
             command.reset |= next.reset;
         }
@@ -488,14 +692,61 @@ fn watch_worker(
         if command.reset {
             watcher = None;
             registered.clear();
+            cached.clear();
         }
+        let active_roots: HashSet<&Path> = command
+            .targets
+            .iter()
+            .map(|target| target.worktree.as_path())
+            .collect();
+        cached.retain(|root, _| active_roots.contains(root.as_path()));
+
         let mut desired = HashSet::new();
         let mut status = Ok(());
+        let mut synced_roots = Vec::new();
         for target in &command.targets {
-            if let Err(error) = collect_directories(target, &mut desired)
-                .with_context(|| format!("Cannot watch {}", target.worktree.display()))
+            let sync_kind = command.sync_roots.get(&target.worktree).copied();
+            let needs_full = sync_kind == Some(SyncKind::Full)
+                || cached
+                    .get(&target.worktree)
+                    .is_none_or(|entry| entry.target != *target);
+            if needs_full {
+                synced_roots.push(target.worktree.clone());
+                match collect_base_directories(target)
+                    .and_then(|base_dirs| {
+                        let tracked_dirs = collect_tracked_directories(target, &base_dirs)?;
+                        Ok((base_dirs, tracked_dirs))
+                    })
+                    .with_context(|| format!("Cannot watch {}", target.worktree.display()))
+                {
+                    Ok((base_dirs, tracked_dirs)) => {
+                        cached.insert(
+                            target.worktree.clone(),
+                            CachedRepoDirs {
+                                target: target.clone(),
+                                base_dirs,
+                                tracked_dirs,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        status = Err(format!("{error:#}"));
+                    }
+                }
+            } else if sync_kind == Some(SyncKind::TrackedOnly)
+                && let Some(entry) = cached.get_mut(&target.worktree)
             {
-                status = Err(format!("{error:#}"));
+                synced_roots.push(target.worktree.clone());
+                match collect_tracked_directories(target, &entry.base_dirs)
+                    .with_context(|| format!("Cannot watch {}", target.worktree.display()))
+                {
+                    Ok(tracked_dirs) => entry.tracked_dirs = tracked_dirs,
+                    Err(error) => status = Err(format!("{error:#}")),
+                }
+            }
+            if let Some(entry) = cached.get(&target.worktree) {
+                desired.extend(entry.base_dirs.iter().cloned());
+                desired.extend(entry.tracked_dirs.iter().cloned());
             }
         }
         if desired.is_empty() {
@@ -507,10 +758,9 @@ fn watch_worker(
                 let overflow = overflow.clone();
                 let overflow_tx = overflow_tx.clone();
                 match notify::recommended_watcher(move |event: notify::Result<Event>| {
-                    if event
-                        .as_ref()
-                        .is_ok_and(|event| matches!(event.kind, EventKind::Access(_)))
-                    {
+                    if event.as_ref().is_ok_and(|event| {
+                        !event.need_rescan() && matches!(event.kind, EventKind::Access(_))
+                    }) {
                         return;
                     }
                     if events.try_send(Message::Event(event)).is_err() {
@@ -528,25 +778,44 @@ fn watch_worker(
             if let Some(watcher) = &mut watcher {
                 let stale = registered
                     .iter()
-                    .filter(|path| {
+                    .filter(|(path, id)| {
                         !desired.contains(*path)
                             || command
                                 .invalidated
                                 .iter()
                                 .any(|removed| path.starts_with(removed))
+                            || dir_identity(path).ok().as_ref() != Some(*id)
                     })
-                    .cloned()
+                    .map(|(path, _)| path.clone())
                     .collect::<Vec<_>>();
                 for path in stale {
                     let _ = watcher.unwatch(&path);
                     registered.remove(&path);
                     changed = true;
                 }
-                for directory in desired.difference(&registered).cloned().collect::<Vec<_>>() {
+                for directory in desired
+                    .iter()
+                    .filter(|path| !registered.contains_key(*path))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                {
+                    let before = dir_identity(&directory);
                     match watcher.watch(&directory, RecursiveMode::NonRecursive) {
                         Ok(()) => {
-                            registered.insert(directory);
-                            changed = true;
+                            let after = dir_identity(&directory);
+                            match (before, after) {
+                                (Ok(a), Ok(b)) if a == b => {
+                                    registered.insert(directory, b);
+                                    changed = true;
+                                }
+                                _ => {
+                                    let _ = watcher.unwatch(&directory);
+                                    status = Err(format!(
+                                        "{}: directory changed during watch registration",
+                                        directory.display()
+                                    ));
+                                }
+                            }
                         }
                         Err(error) => {
                             status = Err(format!("{}: {error}", directory.display()));
@@ -556,7 +825,11 @@ fn watch_worker(
             }
         }
         if sender
-            .send_blocking(Message::Registered { status, changed })
+            .send_blocking(Message::Registered {
+                status,
+                changed,
+                synced_roots,
+            })
             .is_err()
         {
             break;

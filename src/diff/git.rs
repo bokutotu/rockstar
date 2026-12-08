@@ -1,16 +1,17 @@
 //! Git/gh commands and diff file reads. Repository watch discovery also uses these helpers.
 use super::model::*;
+use crate::git_cmd::{self, checked, ensure_success, git};
 use anyhow::{Context as _, Result, bail, ensure};
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
-    io::Read,
+    io::{Read, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::PermissionsExt,
     },
     path::{Component, Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Stdio},
     sync::Mutex,
 };
 
@@ -18,46 +19,6 @@ const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 // Serialize index writes from separate diff sessions; Git also locks against
 // other processes. Reads do not hold this lock.
 static INDEX_WRITES: Mutex<()> = Mutex::new(());
-
-fn git(root: &Path) -> Command {
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args(["--no-pager", "--literal-pathspecs", "-c", "color.ui=false"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null());
-    // A workspace always addresses its own worktree, not an inherited Git
-    // command's alternate index or repository.
-    for name in [
-        "GIT_DIR",
-        "GIT_COMMON_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_PREFIX",
-    ] {
-        command.env_remove(name);
-    }
-    command
-}
-
-fn checked(command: &mut Command) -> Result<Vec<u8>> {
-    let name = command.get_program().to_string_lossy().into_owned();
-    let output = command
-        .output()
-        .with_context(|| format!("Could not run {name}"))?;
-    ensure_success(&name, output)
-}
-
-fn ensure_success(name: &str, output: Output) -> Result<Vec<u8>> {
-    ensure!(
-        output.status.success(),
-        "{name}: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output.stdout)
-}
 
 fn text(bytes: Vec<u8>) -> Result<String> {
     Ok(String::from_utf8(bytes)?.trim().to_owned())
@@ -72,7 +33,7 @@ fn oid(value: &str) -> Result<()> {
 }
 
 fn path(bytes: &[u8]) -> Result<PathBuf> {
-    let path = PathBuf::from(OsString::from_vec(bytes.to_vec()));
+    let path = git_cmd::bytes_to_path(bytes);
     ensure!(
         !path.as_os_str().is_empty()
             && path.components().all(|c| matches!(c, Component::Normal(_))),
@@ -81,25 +42,22 @@ fn path(bytes: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn repository_root(directory: &Path) -> Result<PathBuf> {
-    let bytes = checked(git(directory).args(["rev-parse", "--show-toplevel"]))
+pub(super) fn load_with_watch_target(
+    directory: &Path,
+    request: DiffRequest,
+) -> Result<(DiffSnapshot, RepositoryWatchTarget)> {
+    let repo = git_cmd::resolve_repo_paths(directory, false)?
         .context("The workspace is not inside a Git working tree")?;
-    // Remove the command's newline, not whitespace in the directory name.
-    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())).canonicalize()?)
-}
-
-pub(crate) fn resolve_watch_target(root: &Path) -> Result<RepositoryWatchTarget> {
-    let resolve = |argument: &str| -> Result<PathBuf> {
-        let bytes = checked(git(root).args(["rev-parse", "--path-format=absolute", argument]))?;
-        let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-        Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())).canonicalize()?)
+    let target = RepositoryWatchTarget {
+        worktree: repo.worktree.canonicalize()?,
+        git_dir: repo.git_dir.canonicalize()?,
+        common_dir: repo.common_dir.canonicalize()?,
     };
-    Ok(RepositoryWatchTarget {
-        worktree: root.to_path_buf(),
-        git_dir: resolve("--git-dir")?,
-        common_dir: resolve("--git-common-dir")?,
-    })
+    let snapshot = match request {
+        DiffRequest::Local(filter) => load_local_diff(&target.worktree, filter)?,
+        DiffRequest::PullRequest => load_pr_diff(&target.worktree, None)?,
+    };
+    Ok((snapshot, target))
 }
 
 pub(super) fn tracked_paths(root: &Path) -> Result<Vec<PathBuf>> {
@@ -108,14 +66,6 @@ pub(super) fn tracked_paths(root: &Path) -> Result<Vec<PathBuf>> {
         .filter(|item| !item.is_empty())
         .map(path)
         .collect()
-}
-
-pub(super) fn load(directory: &Path, request: DiffRequest) -> Result<DiffSnapshot> {
-    let root = repository_root(directory)?;
-    match request {
-        DiffRequest::Local(filter) => load_local_diff(&root, filter),
-        DiffRequest::PullRequest => load_pr_diff(&root, None),
-    }
 }
 
 pub(super) fn changes(root: &Path, args: &[&str], section: DiffSection) -> Result<Vec<DiffEntry>> {
@@ -365,6 +315,58 @@ fn blob(root: &Path, mode: u32, object: &str) -> Result<FileVersion> {
             content: FileContent::Gitlink(object.to_owned()),
         });
     }
+    let filter_arg = format!("--filter=blob:limit={}", MAX_TEXT_BYTES + 1);
+    let mut child = git(root)
+        .args(["cat-file", "--batch", &filter_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Could not run git cat-file")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "{object}^{{blob}}");
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("filter") || stderr.contains("unknown option") {
+            return blob_legacy(root, mode, object);
+        }
+        bail!("git cat-file: {}", stderr.trim());
+    }
+    let stdout = output.stdout;
+    let header_end = stdout
+        .iter()
+        .position(|&b| b == b'\n')
+        .context("Invalid git cat-file batch header")?;
+    let header = std::str::from_utf8(&stdout[..header_end])?;
+    let rest = &stdout[header_end + 1..];
+    if header.ends_with(" excluded") {
+        bail!("File exceeds the 16 MiB diff display limit (staging is still available)");
+    }
+    if header.ends_with(" missing") {
+        bail!("Git blob {object} is missing");
+    }
+    let mut parts = header.split_whitespace();
+    let (_oid, kind, size_str) = (
+        parts.next().context("Invalid git cat-file header")?,
+        parts.next().context("Invalid git cat-file header")?,
+        parts.next().context("Invalid git cat-file header")?,
+    );
+    ensure!(kind == "blob", "Expected Git blob, got {kind}");
+    let size: usize = size_str.parse()?;
+    ensure!(
+        size as u64 <= MAX_TEXT_BYTES,
+        "File exceeds the 16 MiB diff display limit (staging is still available)"
+    );
+    ensure!(
+        rest.len() == size + 1 && rest[size] == b'\n',
+        "Truncated git cat-file blob payload"
+    );
+    Ok(file_version(mode, rest[..size].to_vec()))
+}
+
+fn blob_legacy(root: &Path, mode: u32, object: &str) -> Result<FileVersion> {
     let size: u64 = text(checked(git(root).args(["cat-file", "-s", object]))?)?.parse()?;
     ensure!(
         size <= MAX_TEXT_BYTES,

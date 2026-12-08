@@ -79,6 +79,13 @@ impl HighlightedSource {
             .collect()
     }
 
+    pub(super) fn line_text(&self, index: usize) -> SharedString {
+        self.lines
+            .get(index)
+            .map(|line| line.text.clone())
+            .unwrap_or_default()
+    }
+
     pub(super) fn styled_line(
         &self,
         index: usize,

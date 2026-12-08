@@ -218,18 +218,22 @@ impl FileBuffer {
         cx.notify();
     }
 
-    pub(crate) fn apply_disk_contents(&mut self, contents: Result<String>, cx: &mut Context<Self>) {
+    pub(crate) fn apply_disk_contents(
+        &mut self,
+        contents: std::result::Result<&str, &str>,
+        cx: &mut Context<Self>,
+    ) {
         if self.saving {
             return;
         }
         let state = match contents {
             Ok(contents) if contents == self.saved_text => DiskState::Current,
             Ok(contents) if !self.dirty() => {
-                self.replace_from_disk(contents, cx);
+                self.replace_from_disk(contents.to_owned(), cx);
                 return;
             }
             Ok(_) => DiskState::Changed,
-            Err(error) => DiskState::Unavailable(format!("{error:#}")),
+            Err(error) => DiskState::Unavailable(error.to_owned()),
         };
         // A newer external snapshot must also invalidate a pending explicit
         // reload when local edits prevented us from replacing the text.

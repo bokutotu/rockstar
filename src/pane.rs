@@ -204,7 +204,6 @@ impl Pane {
             })
             .clone();
         self.content = PaneContent::Diff(view);
-        self.set_content_visible(true, cx);
         cx.emit(PanelEvent::LayoutChanged);
         cx.notify();
     }

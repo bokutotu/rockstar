@@ -74,22 +74,35 @@ fn specification(path: &str, expanded: bool) -> (Kind, &'static str, u32) {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if matches!(
-        name.as_str(),
-        "makefile" | "gnumakefile" | "cmakelists.txt" | "dockerfile" | "containerfile"
-    ) || name.starts_with(".env")
-        || name.ends_with(".lock")
+        .unwrap_or("");
+    let name_bytes = name.as_bytes();
+    if name.eq_ignore_ascii_case("makefile")
+        || name.eq_ignore_ascii_case("gnumakefile")
+        || name.eq_ignore_ascii_case("cmakelists.txt")
+        || name.eq_ignore_ascii_case("dockerfile")
+        || name.eq_ignore_ascii_case("containerfile")
+        || name_bytes
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b".env"))
+        || (name_bytes.len() >= 5
+            && name_bytes[name_bytes.len() - 5..].eq_ignore_ascii_case(b".lock"))
     {
         return (Kind::Settings, "Build / configuration", 0x7c6fba);
     }
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
+        .unwrap_or("");
+    let mut lower = [0u8; 16];
+    let ext_lower = if ext.len() <= lower.len() && ext.is_ascii() {
+        for (dst, &src) in lower.iter_mut().zip(ext.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&lower[..ext.len()]).unwrap_or("")
+    } else {
+        return (Kind::File, "File", 0x73808c);
+    };
+    match ext_lower {
         "rs" => (Kind::Code, "Rust source", 0xb85c38),
         "py" | "pyi" | "pyw" => (Kind::Code, "Python source", 0x3776ab),
         "js" | "jsx" | "mjs" | "cjs" => (Kind::Code, "JavaScript source", 0xa58100),

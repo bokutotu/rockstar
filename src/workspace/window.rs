@@ -492,11 +492,8 @@ impl WorkspaceWindow {
         );
         self.opening_diffs.push(key);
         window.push_notification(Notification::info("Loading diff…"), cx);
-        let loading = cx.background_spawn(async move {
-            let snapshot = crate::diff::load(&root, request)?;
-            let target = crate::diff::resolve_watch_target(&snapshot.root)?;
-            Ok::<_, anyhow::Error>((snapshot, target))
-        });
+        let loading = cx
+            .background_spawn(async move { crate::diff::load_with_watch_target(&root, request) });
         cx.spawn_in(window, async move |this, cx| {
             let result = loading.await;
             let _ = this.update_in(cx, |this, window, cx| {

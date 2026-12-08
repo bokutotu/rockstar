@@ -6,12 +6,13 @@ use super::{
 };
 use crate::mode::{Mode, text_key};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, Keystroke, MouseButton, ParentElement as _, Pixels, Render, Role, ScrollStrategy,
-    StatefulInteractiveElement as _, Styled as _, StyledText, UniformListScrollHandle, Window,
-    base::{ElementExt as _, Disableable as _},
-    component::{ActiveTheme as _, button::Button}, div, point, prelude::FluentBuilder as _, px, relative, rgb,
-    uniform_list,
+    App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, Keystroke, MouseButton, ParentElement as _, Pixels,
+    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledText, UniformListScrollHandle, Window,
+    base::{Disableable as _, ElementExt as _, TestSupportExt as _},
+    component::{ActiveTheme as _, button::Button},
+    div, point, prelude::FluentBuilder as _, px, relative, rgb, uniform_list,
 };
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
@@ -28,6 +29,7 @@ pub(crate) struct DiffView {
     // The displayed file is independent of tree navigation/folder selection.
     selected_entry: Option<DiffEntry>,
     revision: u64,
+    entries_revision: u64,
     request: u64,
     loading: bool,
     error: Option<String>,
@@ -54,6 +56,7 @@ impl DiffView {
         .detach();
         let state = session.read(cx);
         let revision = state.revision;
+        let entries_revision = state.entries_revision;
         let tree = DiffTree::new(&state.snapshot.entries);
         let selected_entry = tree.selected_entry().cloned();
         let mut this = Self {
@@ -66,6 +69,7 @@ impl DiffView {
             tree,
             selected_entry,
             revision,
+            entries_revision,
             request: 0,
             loading: false,
             error: None,
@@ -113,21 +117,25 @@ impl DiffView {
     fn sync(&mut self, cx: &mut Context<Self>) {
         let state = self.session.read(cx);
         self.revision = state.revision;
-        let entries = &state.snapshot.entries;
-        self.tree.refresh(entries);
-        let retained = self
-            .selected_entry
-            .as_ref()
-            .and_then(|selected| entries.iter().find(|entry| entry.same_file(selected)))
-            .cloned();
-        let reset_scroll = retained.is_none();
-        self.selected_entry = retained.or_else(|| {
-            self.tree
-                .selected_entry()
-                .or_else(|| self.tree.first_entry())
-                .cloned()
-        });
-        self.scroll_to_selection();
+        let mut reset_scroll = false;
+        if self.entries_revision != state.entries_revision {
+            self.entries_revision = state.entries_revision;
+            let entries = &state.snapshot.entries;
+            self.tree.refresh(entries);
+            let retained = self
+                .selected_entry
+                .as_ref()
+                .and_then(|selected| entries.iter().find(|entry| entry.same_file(selected)))
+                .cloned();
+            reset_scroll = retained.is_none();
+            self.selected_entry = retained.or_else(|| {
+                self.tree
+                    .selected_entry()
+                    .or_else(|| self.tree.first_entry())
+                    .cloned()
+            });
+            self.scroll_to_selection();
+        }
         self.load_selected(reset_scroll, cx);
     }
 
@@ -392,6 +400,7 @@ impl DiffView {
                                     .role(Role::TreeItem)
                                     .aria_label(item.description())
                                     .aria_selected(index == this.tree.selected)
+                                    .test_support()
                                     .when(item.is_folder(), |row| row.aria_expanded(expanded))
                                     .h(px(24.))
                                     .w_full()
@@ -540,6 +549,11 @@ impl DiffView {
                                             .child(
                                                 div()
                                                     .id((if added { "diff-new-line" } else { "diff-old-line" }, index))
+                                                    .aria_value(line.map_or_else(
+                                                        SharedString::default,
+                                                        |i| source.line_text(i),
+                                                    ))
+                                                    .test_support()
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, window, cx| this.comment_line(index, added, window, cx)))
                                                     .w(px(52.))

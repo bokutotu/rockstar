@@ -235,13 +235,14 @@ pub(crate) struct FileTree {
     root: PathBuf,
     git: git_status::GitStatus,
     paths: Vec<String>,
-    visible: Vec<String>,
+    visible: Vec<usize>,
     expanded: HashSet<String>,
     selected: usize,
     focus: FocusHandle,
     pub(crate) bounds: Rc<Cell<Bounds<Pixels>>>,
     scroll: UniformListScrollHandle,
     loading: bool,
+    is_visible: bool,
     scan: Option<Task<()>>,
     refresh_pending: bool,
     reveal_pending: Option<String>,
@@ -258,7 +259,12 @@ impl Focusable for FileTree {
     }
 }
 impl FileTree {
-    pub(crate) fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        root: PathBuf,
+        is_visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (watch, receiver) = FsWatch::new();
         watch.set_targets(WatchTargets {
             directories: HashSet::from([
@@ -279,9 +285,10 @@ impl FileTree {
             }
         })
         .detach();
-        cx.observe_window_activation(window, |this, window, _| {
-            if window.is_window_active() {
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.is_visible {
                 this.watch.recheck();
+                this.request_refresh(cx);
             }
         })
         .detach();
@@ -296,8 +303,9 @@ impl FileTree {
             bounds: Rc::default(),
             scroll: UniformListScrollHandle::default(),
             loading: true,
+            is_visible,
             scan: None,
-            refresh_pending: false,
+            refresh_pending: !is_visible,
             reveal_pending: None,
             debounce: None,
             scan_failed: false,
@@ -305,11 +313,33 @@ impl FileTree {
             window: window.window_handle(),
             scan_retry: None,
         };
-        tree.refresh(cx);
+        if is_visible {
+            tree.refresh(cx);
+        }
         tree
     }
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.is_visible == visible {
+            return;
+        }
+        self.is_visible = visible;
+        if !visible {
+            self.refresh_pending = true;
+            self.debounce = None;
+            self.scan_retry = None;
+        } else {
+            self.watch.recheck();
+            self.refresh(cx);
+        }
+    }
+    fn visible_path(&self, row: usize) -> Option<&str> {
+        self.visible
+            .get(row)
+            .and_then(|&index| self.paths.get(index))
+            .map(String::as_str)
+    }
     fn schedule_scan_retry(&mut self, cx: &mut Context<Self>) {
-        if self.scan_retry.is_some() || !self.scan_failed {
+        if !self.is_visible || self.scan_retry.is_some() || !self.scan_failed {
             return;
         }
         self.scan_retry = Some(cx.spawn(async move |this, cx| {
@@ -317,7 +347,7 @@ impl FileTree {
             let _ = this.update(cx, |this, cx| {
                 this.scan_retry = None;
                 // Traversal and git status failures are separate from OS watch failures.
-                if this.scan_failed {
+                if this.scan_failed && this.is_visible {
                     this.request_refresh(cx);
                 }
             });
@@ -353,7 +383,7 @@ impl FileTree {
     }
     fn request_refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_pending = true;
-        if self.scan.is_some() || self.debounce.is_some() {
+        if !self.is_visible || self.scan.is_some() || self.debounce.is_some() {
             return;
         }
         // A fixed batching window keeps making progress even during continuous changes.
@@ -369,7 +399,7 @@ impl FileTree {
     }
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_pending = true;
-        if self.scan.is_some() {
+        if !self.is_visible || self.scan.is_some() {
             return;
         }
         self.refresh_pending = false;
@@ -412,7 +442,7 @@ impl FileTree {
                             cx.notify();
                         }
                     }
-                    if this.refresh_pending {
+                    if this.refresh_pending && this.is_visible {
                         this.request_refresh(cx);
                     }
                 })
@@ -431,6 +461,8 @@ impl FileTree {
         if !self.loading && self.paths == snapshot.paths && self.git == snapshot.git && reveal.is_none() {
             return;
         }
+        // Capture selected path before replacing `self.paths` so visible indices stay valid.
+        let selected_path = self.visible_path(self.selected).map(str::to_owned);
         self.loading = false;
         self.git = snapshot.git;
         self.paths = snapshot.paths;
@@ -450,9 +482,12 @@ impl FileTree {
             }
         }
         // Automatic updates keep the viewport; explicit creation reveals its entry.
-        self.rebuild(cx);
+        self.rebuild_with_selection(selected_path.as_deref(), cx);
         if let Some(path) = reveal
-            && let Some(index) = self.visible.iter().position(|entry| entry == path)
+            && let Some(index) = self
+                .visible
+                .iter()
+                .position(|&path_index| self.paths[path_index] == path)
         {
             self.selected = index;
             self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
@@ -468,8 +503,7 @@ impl FileTree {
             return;
         }
         self.focus(window, cx);
-        let initial_path =
-            initial_creation_path(self.visible.get(self.selected).map(String::as_str));
+        let initial_path = initial_creation_path(self.visible_path(self.selected));
         creation_dialog::open(
             cx.entity().downgrade(),
             self.root.clone(),
@@ -493,25 +527,31 @@ impl FileTree {
         }
     }
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let selected = self.visible.get(self.selected).cloned();
-        self.visible = self
-            .paths
-            .iter()
-            .filter(|path| {
-                let trimmed = path.trim_end_matches('/');
-                trimmed
-                    .match_indices('/')
-                    .all(|(i, _)| self.expanded.contains(&trimmed[..=i]))
-            })
-            .cloned()
-            .collect();
+        let selected = self.visible_path(self.selected).map(str::to_owned);
+        self.rebuild_with_selection(selected.as_deref(), cx);
+    }
+    fn rebuild_with_selection(&mut self, selected: Option<&str>, cx: &mut Context<Self>) {
+        self.visible.clear();
+        for (index, path) in self.paths.iter().enumerate() {
+            let trimmed = path.trim_end_matches('/');
+            if trimmed
+                .match_indices('/')
+                .all(|(i, _)| self.expanded.contains(&trimmed[..=i]))
+            {
+                self.visible.push(index);
+            }
+        }
         self.selected = selected
-            .and_then(|path| self.visible.iter().position(|visible| visible == &path))
+            .and_then(|path| {
+                self.visible
+                    .iter()
+                    .position(|&path_index| self.paths[path_index] == path)
+            })
             .unwrap_or_else(|| self.selected.min(self.visible.len().saturating_sub(1)));
         cx.notify();
     }
     fn open(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(path) = self.visible.get(index).cloned() {
+        if let Some(path) = self.visible_path(index).map(str::to_owned) {
             self.selected = index;
             if path.ends_with('/') {
                 if !self.expanded.remove(&path) {
@@ -537,7 +577,7 @@ impl FileTree {
             "k" | "up" => self.selected = self.selected.saturating_sub(1),
             "enter" => self.open(self.selected, cx),
             "l" | "right" => {
-                if let Some(path) = self.visible.get(self.selected).cloned() {
+                if let Some(path) = self.visible_path(self.selected).map(str::to_owned) {
                     if path.ends_with('/') {
                         if self.expanded.insert(path) {
                             self.rebuild(cx);
@@ -551,14 +591,18 @@ impl FileTree {
                 }
             }
             "h" | "left" => {
-                if let Some(path) = self.visible.get(self.selected).cloned() {
+                if let Some(path) = self.visible_path(self.selected).map(str::to_owned) {
                     if self.expanded.remove(&path) {
                         self.rebuild(cx);
-                    } else if let Some((parent, _)) = path.trim_end_matches('/').rsplit_once('/')
-                        && let Some(index) =
-                            self.visible.iter().position(|p| p == &format!("{parent}/"))
-                    {
-                        self.selected = index;
+                    } else if let Some(slash) = path.trim_end_matches('/').rfind('/') {
+                        let parent = &path[..=slash];
+                        if let Some(index) = self
+                            .visible
+                            .iter()
+                            .position(|&path_index| self.paths[path_index] == parent)
+                        {
+                            self.selected = index;
+                        }
                     }
                 }
             }
@@ -646,7 +690,7 @@ impl Render for FileTree {
                     cx.processor(|this, range: Range<usize>, _, cx| {
                         range
                             .map(|index| {
-                                let path = &this.visible[index];
+                                let path = &this.paths[this.visible[index]];
                                 let depth = path.trim_end_matches('/').matches('/').count();
                                 let label = path
                                     .trim_end_matches('/')
@@ -669,6 +713,7 @@ impl Render for FileTree {
                                     .aria_label(path.clone())
                                     .aria_description(format!("{}{}", if changes.branch { "Changed from base branch. " } else { "" }, if changes.uncommitted { "Uncommitted changes." } else { "" }))
                                     .aria_selected(index == this.selected)
+                                    .test_support()
                                     .h(px(24.))
                                     .pl(px(8. + depth as f32 * 14.))
                                     .pr_2()
