@@ -29,10 +29,13 @@ pub(crate) enum DiskState {
 pub(crate) struct FileBuffer {
     pub(crate) path: PathBuf,
     pub(crate) text: String,
+    line_starts: Vec<usize>,
     pub(crate) version: i32,
     pub(crate) lsp: Option<Entity<crate::lsp::DocumentBinding>>,
     /// The exact bytes decoded from disk, including BOM and line endings.
     saved_text: String,
+    saved_normalized: String,
+    is_dirty: bool,
     undo: UndoTree,
     insert_group: Option<EntityId>,
     replay_group: Option<u64>,
@@ -41,6 +44,17 @@ pub(crate) struct FileBuffer {
     pub(crate) disk_state: DiskState,
     /// Invalidates disk reads across saves/reloads even if the editor text did not change.
     pub(crate) disk_epoch: u64,
+}
+
+fn compute_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(text.len() / 40 + 1);
+    starts.push(0);
+    for (i, &b) in text.as_bytes().iter().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
 }
 
 impl FileBuffer {
@@ -53,13 +67,18 @@ impl FileBuffer {
             .strip_prefix('\u{feff}')
             .unwrap_or(&saved_text)
             .replace("\r\n", "\n");
+        let line_starts = compute_line_starts(&text);
+        let saved_normalized = text.clone();
         Ok(Self {
             undo: UndoTree::new(&text),
             path,
             text,
+            line_starts,
             version: 0,
             lsp: None,
             saved_text,
+            saved_normalized,
+            is_dirty: false,
             insert_group: None,
             replay_group: None,
             positions: BufferPositions::default(),
@@ -67,6 +86,69 @@ impl FileBuffer {
             disk_state: DiskState::Current,
             disk_epoch: 0,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_text_for_test(path: PathBuf, text: String) -> Self {
+        let line_starts = compute_line_starts(&text);
+        let saved_normalized = text.clone();
+        Self {
+            undo: UndoTree::new(&text),
+            path,
+            saved_text: text.clone(),
+            saved_normalized,
+            is_dirty: false,
+            text,
+            line_starts,
+            version: 0,
+            lsp: None,
+            insert_group: None,
+            replay_group: None,
+            positions: BufferPositions::default(),
+            saving: false,
+            disk_state: DiskState::Current,
+            disk_epoch: 0,
+        }
+    }
+
+    pub(crate) fn line_count(&self) -> usize {
+        self.line_starts.len()
+    }
+
+    pub(crate) fn line_of(&self, offset: usize) -> usize {
+        let offset = offset.min(self.text.len());
+        self.line_starts
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1)
+    }
+
+    pub(crate) fn line_start(&self, line: usize) -> usize {
+        self.line_starts
+            .get(line)
+            .copied()
+            .unwrap_or(self.text.len())
+    }
+
+    pub(crate) fn line_end(&self, line: usize) -> usize {
+        if let Some(&next_start) = self.line_starts.get(line + 1) {
+            next_start.saturating_sub(1)
+        } else {
+            self.text.len()
+        }
+    }
+
+    pub(crate) fn line_range(&self, line: usize) -> std::ops::Range<usize> {
+        let start = self.line_start(line);
+        let end = self.line_end(line).max(start);
+        start..end
+    }
+
+    pub(crate) fn line_str(&self, line: usize) -> &str {
+        &self.text[self.line_range(line)]
+    }
+
+    pub(crate) fn line_starts(&self) -> &[usize] {
+        &self.line_starts
     }
 
     pub(crate) fn serialized(&self) -> String {
@@ -82,16 +164,7 @@ impl FileBuffer {
     }
 
     pub(crate) fn dirty(&self) -> bool {
-        let saved = self
-            .saved_text
-            .strip_prefix('\u{feff}')
-            .unwrap_or(&self.saved_text);
-        if saved.contains("\r\n") {
-            self.text != saved.replace("\r\n", "\n")
-        } else {
-            // LF files need no normalized copy on every title/status paint.
-            self.text != saved
-        }
+        self.is_dirty
     }
 
     pub(crate) fn saved_text(&self) -> String {
@@ -104,6 +177,8 @@ impl FileBuffer {
             .unwrap_or(&written)
             .replace("\r\n", "\n");
         self.saved_text = written;
+        self.saved_normalized = normalized.clone();
+        self.is_dirty = self.text != self.saved_normalized;
         self.saving = false;
         self.disk_epoch += 1;
         self.disk_state = DiskState::Current;
@@ -142,6 +217,9 @@ impl FileBuffer {
             .unwrap_or(&contents)
             .replace("\r\n", "\n");
         self.saved_text = contents;
+        self.saved_normalized = self.text.clone();
+        self.is_dirty = false;
+        self.line_starts = compute_line_starts(&self.text);
         self.undo = UndoTree::new(&self.text);
         self.positions.remap(&before, &self.text);
         self.insert_group = None;
@@ -188,6 +266,8 @@ impl FileBuffer {
         self.insert_group = insert.then_some(source);
         self.replay_group = replay;
         self.text = text;
+        self.line_starts = compute_line_starts(&self.text);
+        self.is_dirty = self.text != self.saved_normalized;
         self.version = self
             .version
             .checked_add(1)
@@ -221,6 +301,8 @@ impl FileBuffer {
             self.positions.marks.entry(name).or_insert(at);
         }
         self.text = text;
+        self.line_starts = compute_line_starts(&self.text);
+        self.is_dirty = self.text != self.saved_normalized;
         self.version = self
             .version
             .checked_add(1)

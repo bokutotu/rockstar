@@ -2,7 +2,6 @@
 mod adapter;
 mod haskell;
 pub(crate) mod language;
-pub(crate) mod providers;
 mod transport;
 
 use crate::file_buffer::{BufferEvent, FileBuffer};

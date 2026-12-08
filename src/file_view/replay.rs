@@ -335,7 +335,7 @@ impl FileView {
                         .as_ref()
                         .is_some_and(|panel| panel.content.focus_handle(cx).is_focused(window))
             }
-            mode if !mode.is_overlay() => self.input.focus_handle(cx).is_focused(window),
+            mode if !mode.is_overlay() => self.focus.is_focused(window),
             _ => false,
         }
     }

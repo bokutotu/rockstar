@@ -1,11 +1,11 @@
 use super::*;
 use crate::lsp::language;
-use gpui_kit::base::input::FoldRange;
 use serde_json::json;
+use surface::projection::FoldSpan;
 
 impl FileView {
-    pub(crate) fn is_composing(&self, cx: &App) -> bool {
-        self.input.read(cx).is_composing()
+    pub(crate) fn is_composing(&self, _: &App) -> bool {
+        self.surface.is_composing()
     }
     pub(super) fn integration(
         &mut self,
@@ -448,13 +448,14 @@ impl FileView {
             .folds
             .iter()
             .filter(|(_, closed)| *closed && self.fold_enabled)
-            .map(|(rows, _)| FoldRange {
+            .map(|(rows, _)| FoldSpan {
                 start_line: rows.start,
                 end_line: rows.end,
             })
             .collect();
-        self.input
-            .update(cx, |input, cx| input.set_manual_folds(folds, cx));
+        let buffer_lines = self.buffer.read(cx).line_count();
+        self.surface.set_folds(buffer_lines, folds);
+        cx.notify();
     }
     fn fold_command(&mut self, command: &str, count: usize, cx: &mut Context<Self>) {
         let line = row(&self.buffer.read(cx).text, self.vim.cursor);

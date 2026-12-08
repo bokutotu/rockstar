@@ -94,8 +94,8 @@ impl FileView {
         cx: &mut Context<Self>,
     ) {
         self.close_lsp_popup(window, cx);
-        self.input
-            .update(cx, |input, cx| input.dismiss_lsp_overlays(cx));
+        self.dismiss_completion(cx);
+        self.dismiss_hover_popup(cx);
         let path = self.buffer.read(cx).path.clone();
         let panel = DocumentationPanel {
             content: MarkdownContent::new(&markdown, path.parent().unwrap(), cx),

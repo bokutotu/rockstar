@@ -1,8 +1,5 @@
 use super::*;
-use gpui_kit::{
-    HighlightStyle, Pixels, Point,
-    base::input::{TextDecoration, TextDecorationCollection},
-};
+use gpui_kit::{Pixels, Point};
 
 pub(super) struct SearchSession {
     pub origin: VimViewState,
@@ -12,14 +9,6 @@ pub(super) struct SearchSession {
     pub history: usize,
     pub previous_input: String,
     pub error: Option<String>,
-}
-pub(super) fn decorations(
-    input: &Entity<EditorState>,
-    cx: &mut Context<FileView>,
-) -> TextDecorationCollection {
-    input.update(cx, |input, cx| {
-        input.create_decorations_collection(Vec::new(), cx)
-    })
 }
 impl FileView {
     pub(super) fn begin_search(
@@ -31,7 +20,7 @@ impl FileView {
     ) {
         self.search_session = Some(SearchSession {
             origin: self.vim.clone(),
-            scroll: self.input.read(cx).scroll_offset(),
+            scroll: self.surface.scroll,
             command,
             forward,
             history: self.shared.read(cx).search_history.len(),
@@ -45,19 +34,16 @@ impl FileView {
         self.search.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
-    pub(super) fn highlight_search(&self, ranges: &[Range<usize>], cx: &mut Context<Self>) {
-        let style = HighlightStyle {
-            background_color: Some(cx.theme().selection),
-            ..Default::default()
-        };
-        self.search_highlights.set(
-            ranges
-                .iter()
-                .filter(|r| !r.is_empty())
-                .map(|r| TextDecoration::new(r.clone(), style))
-                .collect(),
-            cx,
-        );
+    pub(super) fn highlight_search(&mut self, ranges: &[Range<usize>], cx: &mut Context<Self>) {
+        self.surface.search_ranges = ranges
+            .iter()
+            .filter(|r| !r.is_empty())
+            .cloned()
+            .collect();
+        self.surface
+            .search_ranges
+            .sort_unstable_by_key(|r| (r.start, r.end));
+        cx.notify();
     }
     pub(super) fn update_search(&mut self, cx: &mut Context<Self>) {
         let input = self.search.read(cx).value().to_string();
@@ -72,7 +58,7 @@ impl FileView {
         if input.is_empty() {
             self.vim = origin;
             self.select(cx);
-            self.search_highlights.clear(cx);
+            self.surface.search_ranges.clear();
             return;
         }
         let result = SearchSpec::parse(&input, forward, self.shared.read(cx).search.as_ref())
@@ -113,13 +99,13 @@ impl FileView {
         };
         self.search_open = false;
         self.vim = session.origin;
-        self.input
-            .update(cx, |input, cx| input.set_scroll_offset(session.scroll, cx));
+        self.surface.scroll = session.scroll;
         cx.set_global(self.vim.mode);
-        self.input.focus_handle(cx).focus(window, cx);
-        self.select(cx);
+        self.focus.focus(window, cx);
+        self.sync_selections(cx);
         if !accept {
-            self.search_highlights.clear(cx);
+            self.surface.search_ranges.clear();
+            cx.notify();
             return;
         }
         let input = self.search.read(cx).value().to_string();

@@ -13,7 +13,7 @@ impl FileView {
         if self.lsp_ui.documentation.is_some() {
             return self.documentation_key(key, window, cx);
         }
-        if self.input.read(cx).is_composing() {
+        if self.surface.is_composing() {
             return false;
         }
         if self.vim.mode == Mode::Normal
@@ -65,7 +65,7 @@ impl FileView {
             } else {
                 self.insert = None;
                 if self.vim.mode == Mode::Normal {
-                    self.search_highlights.clear(cx);
+                    self.surface.search_ranges.clear();
                 }
                 self.set_mode(Mode::Normal, cx);
                 self.select(cx);
@@ -272,7 +272,17 @@ impl FileView {
                 }
                 "left" | "right" | "home" | "end" => {
                     self.break_insert(true, cx);
-                    return false;
+                    let buffer = self.buffer.read(cx);
+                    let new_cursor = match key.key.as_str() {
+                        "left" => word_backward(&buffer.text, at, 1, false),
+                        "right" => word_forward(&buffer.text, at, 1, false),
+                        "home" => 0,
+                        "end" => buffer.text.len(),
+                        _ => at,
+                    };
+                    self.vim.cursor = new_cursor;
+                    self.select_and_notify_lsp(window, cx);
+                    return true;
                 }
                 _ => {} // Do not fall through to Ctrl-a/select-all, Ctrl-x/cut, etc.
             }
@@ -295,6 +305,71 @@ impl FileView {
             "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown"
         ) {
             self.break_insert(true, cx);
+            let at = self.vim.cursor;
+            let next_cursor = {
+                let buffer = self.buffer.read(cx);
+                let line = buffer.line_of(at);
+                let line_start = buffer.line_start(line);
+                let col = display_column(&buffer.text, at, self.indent);
+                match key.key.as_str() {
+                    "left" => prev(&buffer.text, at),
+                    "right" => next(&buffer.text, at),
+                    "home" => line_start,
+                    "end" => buffer.line_end(line),
+                    "up" => {
+                        let target_line = line.saturating_sub(1);
+                        let s = buffer.line_start(target_line);
+                        at_column(&buffer.text, s, col, self.indent)
+                    }
+                    "down" => {
+                        let target_line = (line + 1).min(buffer.line_count().saturating_sub(1));
+                        let s = buffer.line_start(target_line);
+                        at_column(&buffer.text, s, col, self.indent)
+                    }
+                    "pageup" | "pagedown" => {
+                        let step = self.surface.visible_row_range.len().saturating_sub(2).max(1);
+                        let target_line = if key.key == "pageup" {
+                            line.saturating_sub(step)
+                        } else {
+                            (line + step).min(buffer.line_count().saturating_sub(1))
+                        };
+                        let s = buffer.line_start(target_line);
+                        at_column(&buffer.text, s, col, self.indent)
+                    }
+                    _ => at,
+                }
+            };
+            self.vim.cursor = next_cursor;
+            self.select_and_notify_lsp(window, cx);
+            return true;
+        }
+        match key.key.as_str() {
+            "backspace" => {
+                let at = self.vim.cursor;
+                if at > 0 {
+                    let from = prev(&self.buffer.read(cx).text, at);
+                    self.replace(from..at, "", from, window, cx);
+                }
+                return true;
+            }
+            "delete" => {
+                let at = self.vim.cursor;
+                let to = next(&self.buffer.read(cx).text, at);
+                if to > at {
+                    self.replace(at..to, "", at, window, cx);
+                }
+                return true;
+            }
+            "enter" => {
+                self.type_text("\n", window, cx);
+                return true;
+            }
+            "tab" => {
+                let spaces = " ".repeat(self.indent.max(1));
+                self.type_text(&spaces, window, cx);
+                return true;
+            }
+            _ => {}
         }
         false
     }
@@ -509,12 +584,15 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.buffer.read(cx).text.clone();
         let at = self.vim.cursor;
         match command.action.clone() {
             Action::Target(target) => {
                 if let Some(resolved) = self.resolve(&target, &command, None, cx) {
                     self.set_selection(resolved, &target, cx);
+                    self.schedule_lsp_cursor(window, cx);
+                    if self.focus.is_focused(window) {
+                        window.invalidate_character_coordinates();
+                    }
                 } else if self.command_error.is_none()
                     && self.shared.read(cx).macros.running
                     && !self.shared.read(cx).macros.waiting
@@ -526,7 +604,11 @@ impl FileView {
                 let resolved = if let Some(target) = target {
                     self.resolve(&target, &command, Some(op), cx)
                 } else {
-                    Some(visual_target(&text, &self.vim, self.indent))
+                    Some(visual_target(
+                        &self.buffer.read(cx).text,
+                        &self.vim,
+                        self.indent,
+                    ))
                 };
                 if let Some(resolved) = resolved {
                     let shifts = if self.vim.mode.is_visual() {
@@ -552,15 +634,20 @@ impl FileView {
                     if !self.vim.mode.is_visual() {
                         self.vim.anchor = at;
                     }
-                    self.vim.block_columns = (
-                        display_column(&text, self.vim.anchor, self.indent),
-                        display_column(&text, at, self.indent),
-                    );
+                    let (a_col, c_col) = {
+                        let text = &self.buffer.read(cx).text;
+                        (
+                            display_column(text, self.vim.anchor, self.indent),
+                            display_column(text, at, self.indent),
+                        )
+                    };
+                    self.vim.block_columns = (a_col, c_col);
                     self.set_mode(mode, cx);
                 }
                 self.select(cx);
             }
             Action::ExchangeEnds(horizontal) => {
+                let text = self.buffer.read(cx).text.clone();
                 if self.vim.mode == Mode::VisualBlock {
                     std::mem::swap(&mut self.vim.block_columns.0, &mut self.vim.block_columns.1);
                     if horizontal {
@@ -587,8 +674,11 @@ impl FileView {
             Action::Reselect => {
                 if let Some(selection) = self.vim.last_visual.clone() {
                     self.remember_visual();
-                    self.vim.anchor = normal_cursor(&text, selection.anchor);
-                    self.vim.cursor = normal_cursor(&text, selection.cursor);
+                    {
+                        let text = &self.buffer.read(cx).text;
+                        self.vim.anchor = normal_cursor(text, selection.anchor);
+                        self.vim.cursor = normal_cursor(text, selection.cursor);
+                    }
                     self.vim.block_columns = selection.columns;
                     self.set_mode(
                         match selection.kind {
@@ -602,6 +692,7 @@ impl FileView {
                 }
             }
             Action::Replace(c) => {
+                let text = self.buffer.read(cx).text.clone();
                 let target = if self.vim.mode.is_visual() {
                     visual_target(&text, &self.vim, self.indent)
                 } else {
@@ -661,6 +752,7 @@ impl FileView {
                 self.paste(before, after, command.register, command.count, window, cx)
             }
             Action::DeleteChars(backward) => {
+                let text = self.buffer.read(cx).text.clone();
                 let target = if self.vim.mode.is_visual() {
                     ResolvedTarget::line(line_range(&text, self.vim.anchor, at))
                 } else {
@@ -678,7 +770,8 @@ impl FileView {
             }
             Action::LineEnd(op) => {
                 let target = if self.vim.mode.is_visual() {
-                    Some(ResolvedTarget::line(line_range(&text, self.vim.anchor, at)))
+                    let text = &self.buffer.read(cx).text;
+                    Some(ResolvedTarget::line(line_range(text, self.vim.anchor, at)))
                 } else {
                     self.resolve(
                         &Target::Motion(Motion::Key("$".into())),
@@ -692,18 +785,23 @@ impl FileView {
                 }
             }
             Action::ChangeLines => {
-                let target = if self.vim.mode.is_visual() {
-                    ResolvedTarget::line(line_range(&text, self.vim.anchor, at))
-                } else {
-                    ResolvedTarget::line(line_range(
-                        &text,
-                        at,
-                        line_at(&text, row(&text, at) + command.count - 1),
-                    ))
+                let target = {
+                    let buffer = self.buffer.read(cx);
+                    if self.vim.mode.is_visual() {
+                        ResolvedTarget::line(line_range(&buffer.text, self.vim.anchor, at))
+                    } else {
+                        let line = buffer.line_of(at) + command.count - 1;
+                        ResolvedTarget::line(line_range(
+                            &buffer.text,
+                            at,
+                            buffer.line_start(line.min(buffer.line_count().saturating_sub(1))),
+                        ))
+                    }
                 };
                 self.operate(Operator::Change, target, command.register, 1, window, cx);
             }
             Action::SwapChars => {
+                let text = self.buffer.read(cx).text.clone();
                 let mut to = at;
                 for _ in 0..command.count {
                     to = next(&text, to).min(end(&text, at));
@@ -722,10 +820,13 @@ impl FileView {
                 }
             }
             Action::Join(space) => {
+                let text = self.buffer.read(cx).text.clone();
                 let (first, count) = if self.vim.mode.is_visual() {
+                    let buffer = self.buffer.read(cx);
                     (
                         start(&text, at.min(self.vim.anchor)),
-                        row(&text, at.max(self.vim.anchor)) - row(&text, at.min(self.vim.anchor))
+                        buffer.line_of(at.max(self.vim.anchor))
+                            - buffer.line_of(at.min(self.vim.anchor))
                             + 1,
                     )
                 } else {
@@ -737,6 +838,7 @@ impl FileView {
                 }
             }
             Action::Number(increase) => {
+                let text = self.buffer.read(cx).text.clone();
                 if self.vim.mode.is_visual() {
                     let target = visual_target(&text, &self.vim, self.indent);
                     let mut edits = Vec::new();
@@ -795,94 +897,127 @@ impl FileView {
             Action::Integration(name) => {
                 self.integration(&name, command.count, command.explicit_count, window, cx)
             }
-            Action::Scroll(key) => self.scroll_key(&key, command.count, command.explicit_count, cx),
+            Action::Scroll(key) => {
+                self.scroll_key(&key, command.count, command.explicit_count, cx);
+                self.schedule_lsp_cursor(window, cx);
+            }
             Action::Save => self.save(window, cx),
         }
     }
 
     fn scroll_key(&mut self, key: &str, count: usize, explicit: bool, cx: &mut Context<Self>) {
         let geometry = self.geometry(cx);
-        let text = self.buffer.read(cx).text.clone();
-        let current = row(&text, self.vim.cursor);
-        let height = self.input.read(cx).line_height().unwrap_or(px(16.));
-        let cell = cx.theme().mono_font_size * 0.6;
-        let mut offset = self.input.read(cx).scroll_offset();
+        let height = self.surface.line_height;
+        let cell = self.surface.cell_width;
+        let mut offset = self.surface.scroll;
         let rows = geometry.rows.len().max(1);
-        match key {
-            "ctrl-d" | "ctrl-u" | "ctrl-f" | "ctrl-b" | "pageup" | "pagedown" => {
-                let forward = matches!(key, "ctrl-d" | "ctrl-f" | "pagedown");
-                let half = matches!(key, "ctrl-d" | "ctrl-u");
-                let amount = if half {
-                    if explicit { count } else { (rows / 2).max(1) }
-                } else {
-                    rows.saturating_sub(2).max(1).saturating_mul(count)
-                };
-                let line = if forward {
-                    current.saturating_add(amount)
-                } else {
-                    current.saturating_sub(amount)
-                };
-                let col = self
-                    .vim
-                    .column
-                    .unwrap_or_else(|| display_column(&text, self.vim.cursor, self.indent));
-                self.vim.column = Some(col);
-                self.vim.cursor = normal_cursor(
-                    &text,
-                    at_column(&text, line_at(&text, line), col, self.indent),
-                );
-                let moved = row(&text, self.vim.cursor) as f32 - current as f32;
-                offset.y -= height * moved;
-            }
-            "ctrl-e" | "ctrl-y" => {
-                let forward = key == "ctrl-e";
-                let top = if forward {
-                    geometry.rows.start.saturating_add(count)
-                } else {
-                    geometry.rows.start.saturating_sub(count)
-                };
-                let line = current.clamp(top, top + rows - 1);
-                self.vim.cursor = normal_cursor(
-                    &text,
-                    at_column(
-                        &text,
-                        line_at(&text, line),
-                        display_column(&text, self.vim.cursor, self.indent),
-                        self.indent,
-                    ),
-                );
-                offset.y = -(height * top as f32);
-            }
-            "zt" | "zz" | "zb" | "zenter" | "z." | "z-" => {
-                if explicit {
-                    self.vim.cursor = normal_cursor(&text, line_at(&text, count - 1));
+        let (current, new_cursor, new_column, disp_col) = {
+            let buffer = self.buffer.read(cx);
+            let current = buffer.line_of(self.vim.cursor);
+            let max_line = buffer.line_count().saturating_sub(1);
+            let disp_col = display_column(&buffer.text, self.vim.cursor, self.indent);
+            match key {
+                "ctrl-d" | "ctrl-u" | "ctrl-f" | "ctrl-b" | "pageup" | "pagedown" => {
+                    let forward = matches!(key, "ctrl-d" | "ctrl-f" | "pagedown");
+                    let half = matches!(key, "ctrl-d" | "ctrl-u");
+                    let amount = if half {
+                        if explicit { count } else { (rows / 2).max(1) }
+                    } else {
+                        rows.saturating_sub(2).max(1).saturating_mul(count)
+                    };
+                    let line = if forward {
+                        current.saturating_add(amount).min(max_line)
+                    } else {
+                        current.saturating_sub(amount)
+                    };
+                    let col = self.vim.column.unwrap_or(disp_col);
+                    let pos = normal_cursor(
+                        &buffer.text,
+                        at_column(&buffer.text, buffer.line_start(line), col, self.indent),
+                    );
+                    let new_row = buffer.line_of(pos);
+                    let old_d = self.surface.projection.line_to_display_row(current);
+                    let new_d = self.surface.projection.line_to_display_row(new_row);
+                    offset.y -= height * (new_d as f32 - old_d as f32);
+                    (current, Some(pos), Some(Some(col)), disp_col)
                 }
-                if matches!(key, "zenter" | "z." | "z-") {
-                    self.vim.cursor = first_nonblank(&text, self.vim.cursor);
+                "ctrl-e" | "ctrl-y" => {
+                    let forward = key == "ctrl-e";
+                    let top = if forward {
+                        geometry.rows.start.saturating_add(count).min(max_line)
+                    } else {
+                        geometry.rows.start.saturating_sub(count)
+                    };
+                    let line = current.clamp(top, (top + rows - 1).min(max_line));
+                    let pos = normal_cursor(
+                        &buffer.text,
+                        at_column(&buffer.text, buffer.line_start(line), disp_col, self.indent),
+                    );
+                    let top_d = self.surface.projection.line_block_start(top);
+                    offset.y = -(height * top_d as f32);
+                    (current, Some(pos), None, disp_col)
                 }
-                let margin = if matches!(key, "zz" | "z.") {
-                    rows / 2
-                } else if matches!(key, "zb" | "z-") {
-                    rows - 1
-                } else {
-                    0
-                };
-                offset.y = -(height * row(&text, self.vim.cursor).saturating_sub(margin) as f32);
+                "zt" | "zz" | "zb" | "zenter" | "z." | "z-" => {
+                    let mut pos = self.vim.cursor;
+                    if explicit {
+                        let target_line = count.saturating_sub(1).min(max_line);
+                        pos = normal_cursor(&buffer.text, buffer.line_start(target_line));
+                    }
+                    if matches!(key, "zenter" | "z." | "z-") {
+                        pos = first_nonblank(&buffer.text, pos);
+                    }
+                    let margin = if matches!(key, "zz" | "z.") {
+                        rows / 2
+                    } else if matches!(key, "zb" | "z-") {
+                        rows.saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    let target_d = self
+                        .surface
+                        .projection
+                        .line_to_display_row(buffer.line_of(pos));
+                    offset.y = -(height * target_d.saturating_sub(margin) as f32);
+                    (current, Some(pos), None, disp_col)
+                }
+                "zh" => {
+                    offset.x += cell * count as f32;
+                    (current, None, None, disp_col)
+                }
+                "zl" => {
+                    offset.x -= cell * count as f32;
+                    (current, None, None, disp_col)
+                }
+                "zH" => {
+                    offset.x += cell * (geometry.columns / 2 * count) as f32;
+                    (current, None, None, disp_col)
+                }
+                "zL" => {
+                    offset.x -= cell * (geometry.columns / 2 * count) as f32;
+                    (current, None, None, disp_col)
+                }
+                "zs" => {
+                    offset.x = -(cell * disp_col as f32);
+                    (current, None, None, disp_col)
+                }
+                "ze" => {
+                    offset.x = -(cell * disp_col.saturating_sub(geometry.columns - 1) as f32);
+                    (current, None, None, disp_col)
+                }
+                _ => return,
             }
-            "zh" => offset.x += cell * count as f32,
-            "zl" => offset.x -= cell * count as f32,
-            "zH" => offset.x += cell * (geometry.columns / 2 * count) as f32,
-            "zL" => offset.x -= cell * (geometry.columns / 2 * count) as f32,
-            "zs" => offset.x = -(cell * display_column(&text, self.vim.cursor, self.indent) as f32),
-            "ze" => {
-                offset.x = -(cell
-                    * display_column(&text, self.vim.cursor, self.indent)
-                        .saturating_sub(geometry.columns - 1) as f32)
-            }
-            _ => return,
+        };
+        let _ = (current, disp_col);
+        if let Some(col) = new_column {
+            self.vim.column = col;
         }
-        self.select(cx);
-        self.input
-            .update(cx, |input, cx| input.set_scroll_offset(offset, cx));
+        if let Some(pos) = new_cursor {
+            self.vim.cursor = pos;
+        }
+        self.surface.scroll = offset;
+        self.surface.clamp_scroll(self.surface.text_bounds.size);
+        self.surface.reveal_cursor = false;
+        self.sync_selections(cx);
+        cx.notify();
     }
 }

@@ -3,13 +3,13 @@ use std::{ops::Range, time::Duration};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, Keystroke, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, TextRun, Window, canvas,
+    StatefulInteractiveElement as _, Styled as _, Task, Window,
     component::{
         ActiveTheme as _, WindowExt as _,
-        input::{Editor, EditorState, Enter, Input, InputEvent, InputState, Redo, TabSize, Undo},
+        input::{Enter, Input, InputEvent, InputState, Redo, Undo},
         notification::Notification,
     },
-    div, point,
+    div,
     prelude::FluentBuilder as _,
     px,
 };
@@ -29,25 +29,32 @@ mod navigation;
 mod preview;
 mod replay;
 mod searching;
+pub(crate) mod surface;
+#[cfg(test)]
+mod tests;
 mod vim;
 use editing::InsertSession;
 use lsp::LspViewState;
 pub(crate) use lsp::Navigate;
 pub(crate) use navigation::VimEvent;
 pub(crate) use replay::key_input;
+use surface::{SurfaceState, element::SourceSurfaceElement, highlight::parse_in_background};
 use vim::*;
 pub(crate) use vim::{BufferLocation, JumpList, ReplayInput, VimSharedState};
 
+const HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(80);
+
 pub(crate) struct FileView {
     pub(crate) buffer: Entity<FileBuffer>,
-    input: Entity<EditorState>,
+    pub(super) focus: FocusHandle,
+    pub(super) surface: SurfaceState,
+    last_buffer_version: i32,
     vim: VimViewState,
     shared: Entity<VimSharedState>,
     insert: Option<InsertSession>,
     search: Entity<InputState>,
     search_open: bool,
     search_session: Option<searching::SearchSession>,
-    search_highlights: gpui_kit::base::input::TextDecorationCollection,
     jumps: Entity<JumpList>,
     change: Option<RepeatableChange>,
     change_dirty: bool,
@@ -78,160 +85,88 @@ impl FileView {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.on_release(|this, cx| {
-            if let Some(preview) = &this.preview { preview.content.shutdown(cx); }
+            if let Some(preview) = &this.preview {
+                preview.content.shutdown(cx);
+            }
             if let Some(panel) = &this.lsp_ui.documentation {
                 panel.content.shutdown(cx);
             }
         })
         .detach();
         cx.observe(&shared, |_, _, cx| cx.notify()).detach();
-        let document = buffer.read(cx);
-        let (language, indent) = language_settings(&document.path);
-        let text = document.text.clone();
-        let input = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language(language)
-                .line_number(false)
-                .folding(false)
-                .soft_wrap(false)
-                .tab_size(TabSize {
-                    tab_size: indent,
-                    hard_tabs: false,
-                })
-                .default_value(text)
-                .searchable(false)
-        });
-        input.update(cx, |input, cx| {
-            input.set_readonly(true, cx);
-            // Pair insertion is not a Neovim default and also interferes with R.
-            input.set_auto_close(false, window, cx);
-        });
+        let (language, indent, line_count, version) = {
+            let document = buffer.read(cx);
+            let (language, indent) = language_settings(&document.path);
+            (language, indent, document.line_count(), document.version)
+        };
+        let focus = cx.focus_handle();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
-        let search_highlights = searching::decorations(&input, cx);
+        let surface = SurfaceState::new(language, line_count);
+
+        cx.on_blur(&focus, window, |this, _, cx| {
+            this.vim.pending.clear();
+            if let Some(insert) = &mut this.insert {
+                insert.count = 1;
+                insert.block = None;
+            }
+            this.surface.mouse_selecting = false;
+            this.surface.scrollbar_drag = None;
+            this.dismiss_completion(cx);
+            this.dismiss_hover_popup(cx);
+            if !this.lsp_ui.has_popup() && this.lsp_ui.documentation.is_none() {
+                this.cancel_lsp_request();
+            }
+            this.buffer.update(cx, |buffer, _| buffer.end_insert());
+            cx.notify();
+        })
+        .detach();
+
         cx.observe_in(&buffer, window, |this, _, window, cx| {
-            let text = this.buffer.read(cx).text.clone();
-            if let Some(preview) = &mut this.preview { preview.content.set_text(&text, cx); }
-            let old = this.input.read(cx).value();
-            if old.as_ref() != text {
-                // An external edit invalidates insertion replay positions.
-                this.insert = None;
-                this.change = None;
-                this.vim.pending.clear();
-                let id = this.buffer.entity_id();
-                this.jumps
-                    .update(cx, |jumps, _| jumps.remap(id, &old, &text));
-                this.vim.cursor = map_offset(&old, &text, this.vim.cursor);
-                this.vim.anchor = map_offset(&old, &text, this.vim.anchor);
+            let (version, line_count, has_preview) = {
+                let buf = this.buffer.read(cx);
+                (buf.version, buf.line_count(), this.preview.is_some())
+            };
+            if version != this.last_buffer_version {
+                this.last_buffer_version = version;
+                if has_preview {
+                    let text = this.buffer.read(cx).text.clone();
+                    if let Some(preview) = &mut this.preview {
+                        preview.content.set_text(&text, cx);
+                    }
+                }
+                let text = &this.buffer.read(cx).text;
+                this.vim.cursor = boundary(text, this.vim.cursor);
+                this.vim.anchor = boundary(text, this.vim.anchor);
                 if !this.vim.mode.is_insert() {
-                    this.vim.cursor = normal_cursor(&text, this.vim.cursor);
+                    this.vim.cursor = normal_cursor(text, this.vim.cursor);
                 }
-                this.set_input(&text, this.vim.cursor..this.vim.cursor, true, window, cx);
-                this.remap_folds(&old, &text, cx);
-                this.select(cx);
+                this.surface.rebuild_projection(line_count);
+                this.sync_selections(cx);
+                this.schedule_highlight(window, cx);
             }
             cx.notify();
         })
         .detach();
-        cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-            if let InputEvent::AnnotationClick(id) = event {
-                this.invoke_lens(*id, window, cx);
-            }
-            if matches!(event, InputEvent::Blur) {
-                this.vim.pending.clear();
-                if let Some(insert) = &mut this.insert {
-                    insert.count = 1;
-                    insert.block = None;
-                }
-                this.buffer.update(cx, |buffer, _| buffer.end_insert());
-            }
-            if matches!(event, InputEvent::Change) {
-                this.input_changed(window, cx);
-            }
-        })
-        .detach();
-        cx.observe_in(&input, window, |this, _, window, cx| {
-            // Native Change and observation callbacks may be delivered in
-            // either order. Keep the pre-edit cursor until Change commits it.
-            if this.input.read(cx).value().as_ref() != this.buffer.read(cx).text {
-                return;
-            }
-            if !this.vim.mode.is_visual()
-                && !this.search_open
-                && !this.input.read(cx).is_composing()
-            {
-                let input = this.input.read(cx);
-                let selection = input.selected_range();
-                let cursor = input.cursor();
-                if this.vim.mode == Mode::Normal
-                    && !selection.is_empty()
-                    && this.input.focus_handle(cx).is_focused(window)
-                {
-                    let last = prev(&input.value(), selection.end);
-                    (this.vim.anchor, this.vim.cursor) = if cursor == selection.start {
-                        (last, selection.start)
-                    } else {
-                        (selection.start, last)
-                    };
-                    this.set_mode(Mode::Visual, cx);
-                } else {
-                    if this.vim.cursor != cursor {
-                        this.vim.column = None;
-                    }
-                    this.vim.cursor = cursor;
-                    if let Some(session) = &mut this.insert {
-                        if session.restart_at_cursor {
-                            session.start = cursor;
-                            session.restart_at_cursor = false;
-                        }
-                    }
-                }
-            } else if matches!(this.vim.mode, Mode::Visual | Mode::VisualLine)
-                && !this.search_open
-                && this.input.focus_handle(cx).is_focused(window)
-            {
-                let input = this.input.read(cx);
-                let selection = input.selected_range();
-                let expected = visual_target(&this.buffer.read(cx).text, &this.vim, this.indent);
-                if expected.ranges.first() != Some(&selection) {
-                    let cursor = input.cursor();
-                    if selection.is_empty() {
-                        this.vim.cursor = normal_cursor(&input.value(), cursor);
-                        this.set_mode(Mode::Normal, cx);
-                    } else {
-                        let last = prev(&input.value(), selection.end);
-                        (this.vim.anchor, this.vim.cursor) = if cursor == selection.start {
-                            (last, selection.start)
-                        } else {
-                            (selection.start, last)
-                        };
-                        this.set_mode(Mode::Visual, cx);
-                    }
-                }
-            }
-            if this.input.focus_handle(cx).is_focused(window) {
-                window.invalidate_character_coordinates();
-            }
-            this.schedule_lsp_cursor(window, cx);
-            cx.notify();
-        })
-        .detach();
+
         cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.update_search(cx);
             }
         })
         .detach();
-        let lsp_ui = LspViewState::new(&input, cx);
+
+        let lsp_ui = LspViewState::new(cx);
         let mut view = Self {
             buffer,
-            input,
-            shared,
+            focus,
+            surface,
+            last_buffer_version: version,
             vim: VimViewState::default(),
+            shared,
             insert: None,
             search,
             search_open: false,
             search_session: None,
-            search_highlights,
             jumps,
             change: None,
             change_dirty: false,
@@ -244,7 +179,51 @@ impl FileView {
             preview: None,
         };
         view.init_lsp(window, cx);
+        view.schedule_highlight(window, cx);
         view
+    }
+
+    pub(super) fn schedule_highlight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (version, text_len) = {
+            let buf = self.buffer.read(cx);
+            (buf.version, buf.text.len())
+        };
+        let language = self.surface.highlighter.language();
+        if language == "plain" || language == "text" || text_len == 0 {
+            return;
+        }
+        let generation = self.surface.highlighter.next_generation();
+        let synced = {
+            let buf = self.buffer.read(cx);
+            self.surface.highlighter.try_sync_parse(&buf.text, version)
+        };
+        if synced {
+            self.surface.highlight_task = None;
+            return;
+        }
+        let text = self.buffer.read(cx).text.clone();
+        let bg = cx.background_executor().clone();
+        self.surface.highlight_task = Some(cx.spawn_in(window, async move |this, cx| {
+            bg.timer(HIGHLIGHT_DEBOUNCE).await;
+            let still_current = this
+                .read_with(cx, |this, _| this.surface.highlighter.generation() == generation)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let parsed = bg
+                .spawn(async move { parse_in_background(language, text) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .surface
+                    .highlighter
+                    .apply_parsed(generation, version, parsed)
+                {
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub(crate) fn mode(&self) -> Mode {
@@ -254,8 +233,12 @@ impl FileView {
         !self.vim.pending.is_empty()
     }
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
-        if let Some(preview) = &self.preview && preview.active {
-            if *cx.global::<Mode>() != Mode::Normal { cx.set_global(Mode::Normal); }
+        if let Some(preview) = &self.preview
+            && preview.active
+        {
+            if *cx.global::<Mode>() != Mode::Normal {
+                cx.set_global(Mode::Normal);
+            }
             preview.content.focus_handle(cx).focus(window, cx);
             return;
         }
@@ -273,7 +256,7 @@ impl FileView {
         if self.search_open {
             self.search.focus_handle(cx).focus(window, cx);
         } else {
-            self.input.focus_handle(cx).focus(window, cx);
+            self.focus.focus(window, cx);
         }
     }
     fn remember_visual(&mut self) {
@@ -297,66 +280,43 @@ impl FileView {
         self.vim.mode = mode;
         self.vim.pending.clear();
         if !mode.is_insert() {
+            self.surface.preedit.clear();
+            self.surface.preedit_selection = 0..0;
+            self.dismiss_completion(cx);
             self.buffer.update(cx, |buffer, _| buffer.end_insert());
         }
-        self.input
-            .update(cx, |input, cx| input.set_readonly(!mode.is_insert(), cx));
         cx.set_global(mode);
         cx.notify();
     }
-    fn set_input(
-        &self,
-        text: &str,
-        selection: Range<usize>,
-        preserve_scroll: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.input.update(cx, |input, cx| {
-            let scroll = input.scroll_offset();
-            input.set_value(text.to_string(), window, cx);
-            input.set_selected_range(selection, cx);
-            if preserve_scroll {
-                input.set_scroll_offset(scroll, cx);
-            }
-        });
+    pub(super) fn sync_selections(&mut self, cx: &Context<Self>) {
+        if self.vim.mode.is_visual() {
+            let text = &self.buffer.read(cx).text;
+            let mut ranges = visual_target(text, &self.vim, self.indent).ranges;
+            ranges.sort_unstable_by_key(|r| (r.start, r.end));
+            self.surface.selections = ranges;
+        } else {
+            self.surface.selections.clear();
+        }
     }
-    fn select(&self, cx: &mut Context<Self>) {
-        let text = &self.buffer.read(cx).text;
-        let mut ranges = if self.vim.mode.is_visual() {
-            visual_target(text, &self.vim, self.indent).ranges
-        } else {
-            vec![self.vim.cursor..self.vim.cursor]
-        };
-        let reversed = if self.vim.mode == Mode::VisualBlock {
-            if self.vim.cursor < self.vim.anchor {
-                ranges.reverse();
-            }
-            self.vim.block_columns.1 < self.vim.block_columns.0
-        } else {
-            self.vim.mode.is_visual() && self.vim.cursor < self.vim.anchor
-        };
-        self.input.update(cx, |input, cx| {
-            if let Some(first) = ranges.first() {
-                input.set_selected_range(first.clone(), cx);
-            }
-            for range in ranges.iter().skip(1) {
-                input.add_selection(range.clone(), cx);
-            }
-            input.set_selection_reversed(reversed, cx);
-        });
+    pub(super) fn select(&mut self, cx: &mut Context<Self>) {
+        self.sync_selections(cx);
+        self.surface.request_reveal_cursor();
         cx.notify();
     }
+    pub(super) fn select_and_notify_lsp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(cx);
+        self.schedule_lsp_cursor(window, cx);
+        if self.focus.is_focused(window) {
+            window.invalidate_character_coordinates();
+        }
+    }
     fn geometry(&self, cx: &App) -> ViewGeometry {
-        let input = self.input.read(cx);
-        let width = input.text_bounds().map_or(80., |b| {
-            f32::from(b.size.width) / f32::from(cx.theme().mono_font_size) / 0.6
-        });
-        let left =
-            (-f32::from(input.scroll_offset().x) / f32::from(cx.theme().mono_font_size) / 0.6)
-                .max(0.);
+        let cell = f32::from(self.surface.cell_width).max(1.);
+        let width = f32::from(self.surface.text_bounds.size.width) / cell;
+        let left = (-f32::from(self.surface.scroll.x) / cell).max(0.);
+        let _ = cx;
         ViewGeometry {
-            rows: input.visible_row_range().unwrap_or(0..20),
+            rows: self.surface.visible_row_range.clone(),
             left_column: left as usize,
             columns: (width as usize).max(1),
             tab: self.indent,
@@ -410,28 +370,38 @@ impl FileView {
         }
     }
 }
+
 impl Focusable for FileView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if let Some(preview) = &self.preview && preview.active {
+        if let Some(preview) = &self.preview
+            && preview.active
+        {
             preview.content.focus_handle(cx)
         } else {
-            self.input.focus_handle(cx)
+            self.focus.clone()
         }
     }
 }
 
 impl Render for FileView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.preview_active() { return self.render_preview(cx); }
+        if self.preview_active() {
+            return self.render_preview(cx);
+        }
         let lsp_popup = self.render_lsp_popup(cx);
         let documentation = self.render_documentation(cx);
+        let completion_popup = self.render_completion_popup(cx);
+        let hover_popup = self.render_hover_popup(cx);
         let lsp_status = self.lsp_status(cx);
         let buffer = self.buffer.read(cx);
+        let cursor_line = buffer.line_of(self.vim.cursor);
+        let line_start = buffer.line_start(cursor_line);
+        let cursor_col = column_in_line(&buffer.text, line_start, self.vim.cursor);
         let status = format!(
             "{} · {}:{}{}{}{}",
             self.vim.mode.label(),
-            row(&buffer.text, self.vim.cursor) + 1,
-            column(&buffer.text, self.vim.cursor) + 1,
+            cursor_line + 1,
+            cursor_col + 1,
             if buffer.saving {
                 " · Saving…"
             } else if buffer.dirty() {
@@ -451,14 +421,15 @@ impl Render for FileView {
         } else {
             status
         };
-        let numbers = self.input.clone();
-        let input = self.input.clone();
-        let cursor = self.vim.cursor;
-        let mode = self.vim.mode;
+        let aria_label = format!("File {}", buffer.path.display());
+        let is_markdown = language_settings(&buffer.path).0 == "markdown";
+        let entity = cx.entity();
+
         div()
             .id("fileview")
             .role(Role::Group)
-            .aria_label(format!("File {}", buffer.path.display()))
+            .aria_label(aria_label)
+            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
@@ -483,111 +454,10 @@ impl Render for FileView {
                     .w_full()
                     .flex()
                     .relative()
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, cx| {
-                                let state = numbers.read(cx);
-                                let Some(rows) = state.visible_row_range() else {
-                                    return;
-                                };
-                                let Some(height) = state.line_height() else {
-                                    return;
-                                };
-                                let current = row(&state.value(), cursor);
-                                let top = state.text_bounds().map_or(bounds.top(), |b| b.top());
-                                let rows = rows
-                                    .map(|line| {
-                                        (line, state.display_map().buffer_line_to_display_row(line))
-                                    })
-                                    .collect::<Vec<_>>();
-                                let folds = state.display_map().folded_ranges().to_vec();
-                                for (line, display_row) in rows {
-                                    if folds
-                                        .iter()
-                                        .any(|r| r.start_line < line && line < r.end_line)
-                                    {
-                                        continue;
-                                    }
-                                    let value: SharedString = if line == current {
-                                        (line + 1).to_string()
-                                    } else {
-                                        line.abs_diff(current).to_string()
-                                    }
-                                    .into();
-                                    let run = TextRun {
-                                        len: value.len(),
-                                        font: window.text_style().font(),
-                                        color: if line == current {
-                                            cx.theme().foreground
-                                        } else {
-                                            cx.theme().muted_foreground
-                                        },
-                                        background_color: None,
-                                        underline: None,
-                                        strikethrough: None,
-                                    };
-                                    let shaped = window.text_system().shape_line(
-                                        value,
-                                        cx.theme().mono_font_size,
-                                        &[run],
-                                        None,
-                                    );
-                                    let y = top + height * display_row as f32;
-                                    if y + height >= bounds.top() && y < bounds.bottom() {
-                                        let _ = shaped.paint(
-                                            point(bounds.right() - shaped.width - px(8.), y),
-                                            height,
-                                            gpui_kit::TextAlign::Left,
-                                            None,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }
-                            },
-                        )
-                        .w(px(48.))
-                        .h_full()
-                        .flex_shrink_0(),
-                    )
-                    .child(
-                        Editor::new(&self.input)
-                            .h_full()
-                            .w_full()
-                            .appearance(false)
-                            .bordered(false)
-                            .readonly(!mode.is_insert())
-                            .aria_label("Source code"),
-                    )
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |_, _, window, cx| {
-                                if (mode == Mode::Normal
-                                    || matches!(mode, Mode::Replace | Mode::VirtualReplace))
-                                    && input.focus_handle(cx).is_focused(window)
-                                {
-                                    let state = input.read(cx);
-                                    let text = state.value();
-                                    if let Some(mut bounds) =
-                                        state.range_to_bounds(&(cursor..next(&text, cursor)))
-                                    {
-                                        if bounds.size.width < px(1.) {
-                                            bounds.size.width = cx.theme().mono_font_size * 0.6;
-                                        }
-                                        window.paint_quad(gpui_kit::outline(
-                                            bounds,
-                                            cx.theme().foreground,
-                                            Default::default(),
-                                        ));
-                                    }
-                                }
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
+                    .overflow_hidden()
+                    .child(SourceSurfaceElement::new(entity))
+                    .children(completion_popup)
+                    .children(hover_popup)
                     .children(documentation),
             )
             .when(self.search_open, |this| {
@@ -612,11 +482,15 @@ impl Render for FileView {
                 )
             })
             .children(lsp_popup)
-            .when(language_settings(&buffer.path).0 == "markdown", |view| view.child(
-                gpui_kit::component::button::Button::new("open-markdown-preview")
-                    .label("Markdown preview (:markdown)")
-                    .on_click(cx.listener(|this, _, window, cx| { let _ = this.toggle_markdown(window, cx); }))
-            ))
+            .when(is_markdown, |view| {
+                view.child(
+                    gpui_kit::component::button::Button::new("open-markdown-preview")
+                        .label("Markdown preview (:markdown)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let _ = this.toggle_markdown(window, cx);
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("file-status")
@@ -631,16 +505,8 @@ impl Render for FileView {
     }
 }
 
-fn map_offset(old: &str, new: &str, offset: usize) -> usize {
-    let edit = editing::difference(old, new);
-    boundary(
-        new,
-        if offset < edit.range.start {
-            offset
-        } else if offset >= edit.range.end {
-            edit.range.start + edit.replacement.len() + offset - edit.range.end
-        } else {
-            edit.range.start + edit.replacement.len()
-        },
-    )
+fn column_in_line(text: &str, line_start: usize, cursor: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let at = boundary(text, cursor).max(line_start);
+    text[line_start..at].graphemes(true).count()
 }

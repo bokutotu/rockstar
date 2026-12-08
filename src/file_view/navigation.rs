@@ -204,15 +204,20 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.buffer.read(cx).text.clone();
+        let (text, line_count, version) = {
+            let buf = self.buffer.read(cx);
+            (buf.text.clone(), buf.line_count(), buf.version)
+        };
+        self.last_buffer_version = version;
         let id = self.buffer.entity_id();
         self.jumps
             .update(cx, |jumps, _| jumps.remap(id, before, &text));
         self.vim.cursor = normal_cursor(&text, at);
-        self.set_input(&text, self.vim.cursor..self.vim.cursor, false, window, cx);
+        self.surface.rebuild_projection(line_count);
         self.remap_folds(before, &text, cx);
         self.reveal_folds(self.vim.cursor, false, cx);
-        self.select(cx);
+        self.schedule_highlight(window, cx);
+        self.select_and_notify_lsp(window, cx);
     }
     pub(super) fn undo_time(
         &mut self,

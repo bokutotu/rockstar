@@ -143,18 +143,6 @@ impl Encoding {
         }
         Ok(start..end)
     }
-    /// GPUI Kit's Position is a Unicode-scalar column, not UTF-16.
-    pub(crate) fn editor_range(
-        self,
-        text: &str,
-        range: lsp_types::Range,
-    ) -> Result<lsp_types::Range> {
-        let bytes = self.range(text, range)?;
-        Ok(lsp_types::Range::new(
-            Self::Utf32.position(text, bytes.start)?,
-            Self::Utf32.position(text, bytes.end)?,
-        ))
-    }
 }
 
 pub(crate) fn change(old: &str, new: &str, encoding: Encoding, incremental: bool) -> Result<Value> {

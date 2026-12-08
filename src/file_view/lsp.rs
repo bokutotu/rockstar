@@ -1,24 +1,23 @@
 use super::documentation::{DocumentationPanel, hover_markdown};
-use super::*;
+use super::{
+    surface::highlight::{CodeLensItem, DiagnosticSpan, InlineHint, SemanticSpan},
+    *,
+};
 use crate::lsp::{
     DocumentSnapshot, ServerState,
     language::{self, Encoding},
-    providers,
 };
 use gpui_kit::{
-    EventEmitter, HighlightStyle, MouseButton,
-    base::input::{
-        AnnotationPlacement, EditorAnnotation, TextDecoration, TextDecorationCollection,
-    },
-    component::button::Button,
+    EventEmitter, MouseButton, Pixels, Point, SharedString,
+    component::{button::Button, highlighter::DiagnosticSeverity},
 };
 use lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, CodeLens,
-    DocumentHighlight, Hover, InlayHintLabel, Location, Position, SemanticToken, SemanticTokens,
-    SemanticTokensLegend, Uri,
+    CompletionItem, CompletionResponse, CompletionTextEdit, DocumentHighlight, Hover,
+    InlayHintLabel, Location, LocationLink, Position, SemanticTokens, SemanticTokensLegend,
+    TextEdit as LspTextEdit, Uri,
 };
-use serde_json::json;
-use std::rc::Rc;
+use serde_json::{Value, json};
 
 #[derive(Clone)]
 pub(crate) struct Navigate {
@@ -28,41 +27,62 @@ pub(crate) struct Navigate {
 }
 impl EventEmitter<Navigate> for FileView {}
 
+struct CompletionMenu {
+    snap: DocumentSnapshot,
+    encoding: Encoding,
+    cursor: usize,
+    items: Vec<CompletionItem>,
+    selected: usize,
+}
+
+struct HoverTooltip {
+    position: Point<Pixels>,
+    text: String,
+}
+
 pub(super) struct LspViewState {
     pub(super) focus: FocusHandle,
     pub(super) documentation: Option<DocumentationPanel>,
-    highlights: TextDecorationCollection,
     cursor_stamp: Option<(i32, usize)>,
     composing: bool,
     cursor_task: Option<Task<()>>,
     task: Option<Task<()>>,
+    completion_task: Option<Task<()>>,
+    completion: Option<CompletionMenu>,
+    hover_task: Option<Task<()>>,
+    hover_tooltip: Option<HoverTooltip>,
     call_tasks: Vec<Task<()>>,
     popup: Option<Popup>,
     generation: u64,
+    completion_generation: u64,
     tag_origin: Option<BufferLocation>,
     lens_snapshot: Option<DocumentSnapshot>,
     lenses: Vec<CodeLens>,
 }
 impl LspViewState {
-    pub(super) fn new(input: &Entity<EditorState>, cx: &mut Context<FileView>) -> Self {
-        let highlights = input.update(cx, |input, cx| {
-            input.create_decorations_collection(Vec::new(), cx)
-        });
+    pub(super) fn new(cx: &mut Context<FileView>) -> Self {
         Self {
             focus: cx.focus_handle(),
             documentation: None,
-            highlights,
             cursor_stamp: None,
             composing: false,
             cursor_task: None,
             task: None,
+            completion_task: None,
+            completion: None,
+            hover_task: None,
+            hover_tooltip: None,
             call_tasks: Vec::new(),
             popup: None,
             generation: 0,
+            completion_generation: 0,
             tag_origin: None,
             lens_snapshot: None,
             lenses: Vec::new(),
         }
+    }
+    pub(super) fn has_popup(&self) -> bool {
+        self.popup.is_some()
     }
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -199,50 +219,34 @@ impl FileView {
         self.lsp_ui.focus.focus(window, cx);
         true
     }
-    fn cancel_lsp_request(&mut self) {
+    pub(super) fn cancel_lsp_request(&mut self) {
         self.lsp_ui.generation += 1;
         self.lsp_ui.task = None;
         self.lsp_ui.tag_origin = None;
+    }
+    pub(super) fn dismiss_completion(&mut self, cx: &mut Context<Self>) {
+        self.lsp_ui.completion_generation += 1;
+        self.lsp_ui.completion_task = None;
+        if self.lsp_ui.completion.take().is_some() {
+            cx.notify();
+        }
+    }
+    pub(super) fn dismiss_hover_popup(&mut self, cx: &mut Context<Self>) {
+        self.lsp_ui.hover_task = None;
+        if self.lsp_ui.hover_tooltip.take().is_some() {
+            cx.notify();
+        }
     }
     pub(super) fn init_lsp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.buffer.read(cx).lsp.clone() else {
             return;
         };
-        // Losing the source focus cancels pending requests even if the user
-        // returns to the same position before a delayed reply arrives.
-        cx.on_blur(&self.input.focus_handle(cx), window, |this, _, _| {
-            if this.lsp_ui.popup.is_none() && this.lsp_ui.documentation.is_none() {
-                this.cancel_lsp_request();
-            }
-        })
-        .detach();
         cx.on_focus_out(&self.lsp_ui.focus, window, |this, _, window, cx| {
             if this.lsp_ui.documentation.is_some() {
                 this.close_documentation(window, cx);
             }
         })
         .detach();
-        let provider = providers::Provider::new(&doc, &self.input);
-        let view = cx.entity().downgrade();
-        let connection = doc.read(cx).session.clone();
-        self.input.update(cx, |input, _| {
-            input.lsp_mut().completion_provider = Some(provider.clone());
-            input.lsp_mut().hover_provider = Some(provider.clone());
-            input.lsp_mut().definition_provider = Some(provider);
-            input.lsp_mut().show_document = Some(Rc::new(move |params, _, cx| {
-                let Some(selection) = params.selection else {
-                    return false;
-                };
-                let _ = view.update(cx, |_, cx| {
-                    cx.emit(Navigate {
-                        uri: params.uri.clone(),
-                        position: selection.start,
-                        encoding: connection.encoding(),
-                    })
-                });
-                true
-            }));
-        });
         cx.observe_in(&doc, window, |this, _, window, cx| {
             this.sync_lsp(cx);
             this.schedule_lsp_cursor(window, cx);
@@ -265,7 +269,7 @@ impl FileView {
     }
     pub(super) fn sync_lsp(&mut self, cx: &mut Context<Self>) {
         // Server positions refer to committed text, not the temporary IME preedit.
-        if self.input.read(cx).is_composing() {
+        if self.surface.is_composing() {
             return;
         }
         let Some(doc) = self.buffer.read(cx).lsp.clone() else {
@@ -283,14 +287,28 @@ impl FileView {
         let mut diagnostics = Vec::new();
         if analysis.diagnostics.version == snap.version {
             for diagnostic in &analysis.diagnostics.value {
-                let mut diagnostic = diagnostic.clone();
-                if let Ok(range) = encoding.editor_range(&snap.text, diagnostic.range) {
-                    diagnostic.range = range;
-                    diagnostics.push(diagnostic);
+                if let Ok(range) = encoding.range(&snap.text, diagnostic.range)
+                    && !range.is_empty()
+                {
+                    let severity = match diagnostic.severity {
+                        Some(lsp_types::DiagnosticSeverity::ERROR) | None => {
+                            DiagnosticSeverity::Error
+                        }
+                        Some(lsp_types::DiagnosticSeverity::WARNING) => DiagnosticSeverity::Warning,
+                        Some(lsp_types::DiagnosticSeverity::INFORMATION) => {
+                            DiagnosticSeverity::Info
+                        }
+                        Some(_) => DiagnosticSeverity::Hint,
+                    };
+                    diagnostics.push(DiagnosticSpan {
+                        range,
+                        severity,
+                        message: diagnostic.message.clone(),
+                    });
                 }
             }
         }
-        let mut annotations = Vec::new();
+        let mut inline_hints = Vec::new();
         if analysis.inlay_hints.version == snap.version {
             for hint in &analysis.inlay_hints.value {
                 let Ok(offset) = encoding.offset(&snap.text, hint.position) else {
@@ -317,16 +335,16 @@ impl FileView {
                     }
                 )
                 .replace(['\n', '\r'], " ");
-                annotations.push(EditorAnnotation {
+                inline_hints.push(InlineHint {
                     offset,
                     label: label.into(),
-                    placement: AnnotationPlacement::Inline,
-                    action: None,
                 });
             }
         }
         self.lsp_ui.lenses.clear();
+        let mut code_lenses = Vec::new();
         if analysis.code_lenses.version == snap.version {
+            let buffer = self.buffer.read(cx);
             for lens in &analysis.code_lenses.value {
                 let Some(command) = &lens.command else {
                     continue;
@@ -336,25 +354,15 @@ impl FileView {
                 };
                 let id = self.lsp_ui.lenses.len();
                 self.lsp_ui.lenses.push(lens.clone());
-                annotations.push(EditorAnnotation {
+                code_lenses.push(CodeLensItem {
+                    line: buffer.line_of(offset),
                     offset,
                     label: command.title.replace(['\n', '\r'], " ").into(),
-                    placement: AnnotationPlacement::AboveLine,
-                    action: Some(id),
+                    action: id,
                 });
             }
         }
         self.lsp_ui.lens_snapshot = Some(snap.clone());
-        let tokens = if analysis.semantic_tokens.version == snap.version {
-            analysis
-                .semantic_tokens
-                .value
-                .as_ref()
-                .and_then(|t| editor_tokens(t, &snap.text, encoding).ok())
-                .unwrap_or_default()
-        } else {
-            SemanticTokens::default()
-        };
         let mut legend: SemanticTokensLegend = serde_json::from_value(
             doc.session.capabilities()["semanticTokensProvider"]["legend"].clone(),
         )
@@ -371,19 +379,30 @@ impl FileView {
                 _ => name,
             })
             .collect();
-        self.input.update(cx, |input, cx| {
-            if let Some(set) = input.diagnostics_mut() {
-                set.clear();
-                set.extend(diagnostics);
-            }
-            input.set_annotations(annotations, cx);
-            input.set_semantic_tokens(&tokens, &legend, cx);
-            cx.notify();
-        });
+        let semantic_tokens = if analysis.semantic_tokens.version == snap.version {
+            analysis
+                .semantic_tokens
+                .value
+                .as_ref()
+                .and_then(|t| {
+                    decode_semantic_spans(t, &legend, &snap.text, self.buffer.read(cx).line_starts(), encoding).ok()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let line_count = self.buffer.read(cx).line_count();
+        self.surface.set_lsp_overlays(
+            line_count,
+            diagnostics,
+            semantic_tokens,
+            inline_hints,
+            code_lenses,
+        );
         cx.notify();
     }
     pub(super) fn schedule_lsp_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let composing = self.input.read(cx).is_composing();
+        let composing = self.surface.is_composing();
         let was_composing = std::mem::replace(&mut self.lsp_ui.composing, composing);
         if composing {
             self.lsp_ui.cursor_task = None;
@@ -422,7 +441,10 @@ impl FileView {
         }
         self.lsp_ui.cursor_stamp = Some(stamp);
         self.lsp_ui.cursor_task = None;
-        self.lsp_ui.highlights.clear(cx);
+        if !self.surface.document_highlights.is_empty() {
+            self.surface.document_highlights.clear();
+            cx.notify();
+        }
         if self
             .lsp_ui
             .popup
@@ -455,27 +477,25 @@ impl FileView {
                     return;
                 }
                 let encoding = doc.read(cx).session.encoding();
-                let highlights = highlights
+                let mut ranges: Vec<Range<usize>> = highlights
                     .unwrap_or_default()
                     .iter()
-                    .filter_map(|h| {
-                        let range = encoding.range(&snap.text, h.range).ok()?;
-                        Some(TextDecoration::new(
-                            range,
-                            HighlightStyle {
-                                background_color: Some(cx.theme().accent.opacity(0.45)),
-                                ..Default::default()
-                            },
-                        ))
-                    })
+                    .filter_map(|h| encoding.range(&snap.text, h.range).ok())
+                    .filter(|r| !r.is_empty())
                     .collect();
-                this.lsp_ui.highlights.set(highlights, cx);
+                ranges.sort_unstable_by_key(|r| (r.start, r.end));
+                this.surface.document_highlights = ranges;
+                cx.notify();
             });
         }));
     }
     pub(crate) fn suspend(&mut self, cx: &mut Context<Self>) {
         self.cancel_lsp_request();
         self.lsp_ui.cursor_task = None;
+        self.lsp_ui.completion_task = None;
+        self.lsp_ui.completion = None;
+        self.lsp_ui.hover_task = None;
+        self.lsp_ui.hover_tooltip = None;
         self.lsp_ui.call_tasks.clear();
         self.lsp_ui.popup = None;
         if let Some(panel) = self.lsp_ui.documentation.take() {
@@ -515,10 +535,8 @@ impl FileView {
                 self.insert = None;
                 self.change = None;
                 self.buffer.update(cx, |buffer, _| buffer.end_insert());
-                self.input
-                    .update(cx, |input, cx| input.set_readonly(true, cx));
                 self.reveal_folds(offset, false, cx);
-                self.select(cx);
+                self.select_and_notify_lsp(window, cx);
                 if activate {
                     self.set_mode(Mode::Normal, cx);
                     self.focus(window, cx);
@@ -611,7 +629,7 @@ impl FileView {
                     || !doc.read(cx).is_current(&snap, cx)
                     || this.vim.cursor != pos
                     || (method == "textDocument/hover" && this.vim.mode != Mode::Normal)
-                    || (!this.input.focus_handle(cx).is_focused(window)
+                    || (!this.focus.is_focused(window)
                         && !this.lsp_ui.focus.is_focused(window))
                 {
                     return;
@@ -631,7 +649,7 @@ impl FileView {
                     "textDocument/definition"
                     | "textDocument/typeDefinition"
                     | "textDocument/implementation"
-                    | "textDocument/references" => match providers::locations(value) {
+                    | "textDocument/references" => match lsp_locations(value) {
                         Ok(locations) => this.show_locations(
                             locations
                                 .into_iter()
@@ -809,7 +827,7 @@ impl FileView {
         // Focus may already belong to a different pane. Closing stale content
         // there must not steal it back.
         if focused {
-            self.input.focus_handle(cx).focus(window, cx);
+            self.focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -1006,8 +1024,64 @@ impl FileView {
             cx.notify();
             return true;
         }
-        if !self.input.focus_handle(cx).is_focused(window) || self.search_open {
+        if !self.focus.is_focused(window) || self.search_open {
             return false;
+        }
+        // Completion menu key handling while open in Insert mode.
+        if self.vim.mode.is_insert() && self.lsp_ui.completion.is_some() {
+            match key.key.as_str() {
+                "escape" => {
+                    self.dismiss_completion(cx);
+                    return true;
+                }
+                "enter" | "tab" => {
+                    self.accept_completion(window, cx);
+                    return true;
+                }
+                "down" => {
+                    if let Some(menu) = &mut self.lsp_ui.completion
+                        && !menu.items.is_empty()
+                    {
+                        menu.selected = (menu.selected + 1) % menu.items.len();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "up" => {
+                    if let Some(menu) = &mut self.lsp_ui.completion
+                        && !menu.items.is_empty()
+                    {
+                        menu.selected = menu
+                            .selected
+                            .checked_sub(1)
+                            .unwrap_or(menu.items.len() - 1);
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "n" if key.modifiers.control => {
+                    if let Some(menu) = &mut self.lsp_ui.completion
+                        && !menu.items.is_empty()
+                    {
+                        menu.selected = (menu.selected + 1) % menu.items.len();
+                        cx.notify();
+                    }
+                    return true;
+                }
+                "p" if key.modifiers.control => {
+                    if let Some(menu) = &mut self.lsp_ui.completion
+                        && !menu.items.is_empty()
+                    {
+                        menu.selected = menu
+                            .selected
+                            .checked_sub(1)
+                            .unwrap_or(menu.items.len() - 1);
+                        cx.notify();
+                    }
+                    return true;
+                }
+                _ => {}
+            }
         }
         match key.key.as_str() {
             "f12" => {
@@ -1030,8 +1104,7 @@ impl FileView {
                     .as_ref()
                     .is_some_and(|doc| doc.read(cx).session.supports("completionProvider"))
                 {
-                    self.input
-                        .update(cx, |input, cx| input.show_completions(window, cx));
+                    self.request_completions(None, window, cx);
                 } else {
                     Self::lsp_error(
                         "Completion unavailable; check the language-server status and project devShell",
@@ -1040,31 +1113,10 @@ impl FileView {
                     );
                 }
             }
-            "escape"
-                if self.vim.mode.is_insert()
-                    && self.input.read(cx).completion_menu_state().open =>
-            {
-                self.input
-                    .update(cx, |input, cx| input.dismiss_completion_overlay(cx));
-            }
-            "n" | "p"
-                if key.modifiers.control
-                    && self.vim.mode.is_insert()
-                    && self.input.read(cx).completion_menu_state().open =>
-            {
-                self.input.update(cx, |input, cx| {
-                    let action: Box<dyn gpui_kit::Action> = if key.key == "n" {
-                        Box::new(gpui_kit::base::input::MoveDown)
-                    } else {
-                        Box::new(gpui_kit::base::input::MoveUp)
-                    };
-                    input.route_overlay_action(action, window, cx);
-                });
-            }
             "escape" => {
                 self.cancel_lsp_request();
-                self.input
-                    .update(cx, |input, cx| input.clear_hover_state(cx));
+                self.dismiss_completion(cx);
+                self.dismiss_hover_popup(cx);
                 return false;
             }
             _ => return false,
@@ -1206,7 +1258,7 @@ impl FileView {
         }
         if command.command.ends_with("gotoLocation")
             && let Some(value) = args.first()
-            && let Ok(locations) = providers::locations(value.clone())
+            && let Ok(locations) = lsp_locations(value.clone())
         {
             self.show_locations(
                 locations
@@ -1243,7 +1295,7 @@ impl FileView {
                 Ok(value) => {
                     if doc.read(cx).is_current(&snap, cx)
                         && !value.is_null()
-                        && let Ok(locations) = providers::locations(value)
+                        && let Ok(locations) = lsp_locations(value)
                     {
                         this.show_locations(
                             locations
@@ -1261,16 +1313,372 @@ impl FileView {
             });
         }));
     }
+    pub(super) fn maybe_trigger_completion(
+        &mut self,
+        typed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.buffer.read(cx).lsp.clone() else {
+            return;
+        };
+        if !doc.read(cx).session.supports("completionProvider") {
+            return;
+        }
+        let is_trigger_char = doc.read(cx).session.capabilities()["completionProvider"]
+            ["triggerCharacters"]
+            .as_array()
+            .is_some_and(|chars| chars.iter().any(|c| c.as_str() == Some(typed)));
+        if is_trigger_char {
+            self.request_completions(Some(typed.to_owned()), window, cx);
+        } else if typed
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            self.request_completions(None, window, cx);
+        } else {
+            self.dismiss_completion(cx);
+        }
+    }
+
+    pub(super) fn request_completions(
+        &mut self,
+        trigger_char: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.buffer.read(cx).lsp.clone() else {
+            return;
+        };
+        let Ok(snap) = doc.read(cx).snapshot(cx) else {
+            return;
+        };
+        let pos = self.vim.cursor;
+        let encoding = doc.read(cx).session.encoding();
+        let Ok(position) = encoding.position(&snap.text, pos) else {
+            return;
+        };
+        let context = if let Some(ch) = trigger_char {
+            json!({"triggerKind": 2, "triggerCharacter": ch})
+        } else {
+            json!({"triggerKind": 1})
+        };
+        let Ok(response) = doc.update(cx, |doc, cx| {
+            doc.request(
+                "textDocument/completion",
+                &snap,
+                json!({"position": position, "context": context}),
+                cx,
+            )
+        }) else {
+            return;
+        };
+        self.lsp_ui.completion_generation += 1;
+        let generation = self.lsp_ui.completion_generation;
+        self.lsp_ui.completion_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(value) = response.recv().await else {
+                return;
+            };
+            let parsed = serde_json::from_value::<CompletionResponse>(if value.is_null() {
+                json!([])
+            } else {
+                value
+            });
+            let Ok(resp) = parsed else {
+                return;
+            };
+            let items = match resp {
+                CompletionResponse::Array(items) => items,
+                CompletionResponse::List(list) => list.items,
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.lsp_ui.completion_generation != generation
+                    || !this.vim.mode.is_insert()
+                    || this.vim.cursor != pos
+                    || !doc.read(cx).is_current(&snap, cx)
+                {
+                    return;
+                }
+                if items.is_empty() {
+                    this.lsp_ui.completion = None;
+                } else {
+                    this.lsp_ui.completion = Some(CompletionMenu {
+                        snap,
+                        encoding,
+                        cursor: pos,
+                        items,
+                        selected: 0,
+                    });
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.lsp_ui.completion.take() else {
+            return;
+        };
+        let Some(item) = menu.items.get(menu.selected).cloned() else {
+            cx.notify();
+            return;
+        };
+        let mut edits: Vec<LspTextEdit> = Vec::new();
+        if let Some(additional) = item.additional_text_edits {
+            edits.extend(additional);
+        }
+        let primary = match item.text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => edit,
+            Some(CompletionTextEdit::InsertAndReplace(edit)) => {
+                LspTextEdit::new(edit.replace, edit.new_text)
+            }
+            None => {
+                let start = menu.snap.text[..menu.cursor]
+                    .char_indices()
+                    .rev()
+                    .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+                    .last()
+                    .map_or(menu.cursor, |(i, _)| i);
+                let Ok(start_pos) = menu.encoding.position(&menu.snap.text, start) else {
+                    cx.notify();
+                    return;
+                };
+                let Ok(end_pos) = menu.encoding.position(&menu.snap.text, menu.cursor) else {
+                    cx.notify();
+                    return;
+                };
+                LspTextEdit::new(
+                    lsp_types::Range::new(start_pos, end_pos),
+                    item.insert_text.unwrap_or(item.label),
+                )
+            }
+        };
+        edits.push(primary.clone());
+        let Ok(new_text) = language::apply_edits(&menu.snap.text, &edits, menu.encoding) else {
+            cx.notify();
+            return;
+        };
+        let edit = editing::difference(&menu.snap.text, &new_text);
+        let cursor_after = edit.range.start + edit.replacement.len();
+        self.commit_transaction(
+            EditTransaction {
+                edits: vec![edit],
+                cursor_before: self.vim.cursor,
+                cursor_after,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn render_completion_popup(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let menu = self.lsp_ui.completion.as_ref()?;
+        let cursor = self.surface.cursor_bounds?;
+        let area = self.surface.surface_bounds;
+        let top = (cursor.bottom() - area.top() + px(2.)).max(px(0.));
+        let left = (cursor.left() - area.left()).clamp(px(0.), (area.size.width - px(260.)).max(px(0.)));
+        let first = menu.selected.saturating_sub(5);
+        Some(
+            div()
+                .id("lsp-completion-menu")
+                .absolute()
+                .top(top)
+                .left(left)
+                .w(px(260.))
+                .max_h(px(220.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().popover)
+                .text_color(cx.theme().popover_foreground)
+                .p_1()
+                .flex()
+                .flex_col()
+                .children(
+                    menu.items
+                        .iter()
+                        .enumerate()
+                        .skip(first)
+                        .take(8)
+                        .map(|(index, item)| {
+                            let label = item.label.clone();
+                            let detail = item.detail.clone().unwrap_or_default();
+                            div()
+                                .id(("completion-item", index))
+                                .px_2()
+                                .py_1()
+                                .flex()
+                                .justify_between()
+                                .gap_2()
+                                .cursor_pointer()
+                                .when(index == menu.selected, |row| row.bg(cx.theme().accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        if let Some(menu) = &mut this.lsp_ui.completion {
+                                            menu.selected = index;
+                                        }
+                                        this.accept_completion(window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(label)
+                                .when(!detail.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(detail),
+                                    )
+                                })
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn request_mouse_hover(
+        &mut self,
+        offset: usize,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // First show any diagnostic covering the hovered offset immediately.
+        let diag_idx = self
+            .surface
+            .diagnostics
+            .partition_point(|d| d.range.end <= offset);
+        let mut messages: Vec<String> = Vec::new();
+        for diag in &self.surface.diagnostics[diag_idx..] {
+            if diag.range.start > offset {
+                break;
+            }
+            if diag.range.start <= offset && offset < diag.range.end {
+                messages.push(diag.message.clone());
+            }
+        }
+        if !messages.is_empty() {
+            self.lsp_ui.hover_tooltip = Some(HoverTooltip {
+                position: pos,
+                text: messages.join("\n"),
+            });
+            cx.notify();
+            return;
+        }
+
+        let Some(doc) = self.buffer.read(cx).lsp.clone() else {
+            return;
+        };
+        if !doc.read(cx).session.supports("hoverProvider") {
+            return;
+        }
+        let Ok(snap) = doc.read(cx).snapshot(cx) else {
+            return;
+        };
+        let Ok(response) = doc.update(cx, |doc, cx| {
+            doc.request_at("textDocument/hover", &snap, offset, cx)
+        }) else {
+            return;
+        };
+        self.lsp_ui.hover_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(value) = response.recv().await else {
+                return;
+            };
+            let Ok(Some(hover)) = serde_json::from_value::<Option<Hover>>(value) else {
+                return;
+            };
+            let Some(markdown) = hover_markdown(&hover.contents) else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.surface.hover_offset == Some(offset) && doc.read(cx).is_current(&snap, cx) {
+                    this.lsp_ui.hover_tooltip = Some(HoverTooltip {
+                        position: pos,
+                        text: markdown,
+                    });
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn render_hover_popup(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let tooltip = self.lsp_ui.hover_tooltip.as_ref()?;
+        let area = self.surface.surface_bounds;
+        let top = (tooltip.position.y - area.top() + self.surface.line_height)
+            .clamp(px(0.), (area.size.height - px(48.)).max(px(0.)));
+        let left = (tooltip.position.x - area.left())
+            .clamp(px(0.), (area.size.width - px(320.)).max(px(0.)));
+        Some(
+            div()
+                .id("lsp-hover-tooltip")
+                .absolute()
+                .top(top)
+                .left(left)
+                .max_w(px(420.))
+                .max_h(px(180.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().popover)
+                .text_color(cx.theme().popover_foreground)
+                .px_2()
+                .py_1()
+                .child(tooltip.text.clone())
+                .into_any_element(),
+        )
+    }
 }
-fn editor_tokens(
+
+fn lsp_locations(value: Value) -> anyhow::Result<Vec<LocationLink>> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let values = if let Value::Array(values) = value {
+        values
+    } else {
+        vec![value]
+    };
+    values
+        .into_iter()
+        .map(|value| {
+            if value.get("targetUri").is_some() {
+                Ok(serde_json::from_value(value)?)
+            } else {
+                let location: lsp_types::Location = serde_json::from_value(value)
+                    .map_err(|e| anyhow::anyhow!("Invalid definition response: {e}"))?;
+                Ok(LocationLink {
+                    origin_selection_range: None,
+                    target_uri: location.uri,
+                    target_range: location.range,
+                    target_selection_range: location.range,
+                })
+            }
+        })
+        .collect()
+}
+
+fn decode_semantic_spans(
     tokens: &SemanticTokens,
+    legend: &SemanticTokensLegend,
     text: &str,
+    line_starts: &[usize],
     encoding: Encoding,
-) -> anyhow::Result<SemanticTokens> {
-    // Index once; rescanning the entire document for every token is quadratic.
-    let lines = text.split('\n').collect::<Vec<_>>();
+) -> anyhow::Result<Vec<SemanticSpan>> {
+    let names: Vec<SharedString> = legend
+        .token_types
+        .iter()
+        .map(|t| SharedString::from(t.as_str().to_owned()))
+        .collect();
     let mut out = Vec::with_capacity(tokens.data.len());
-    let (mut line, mut col, mut old_line, mut old_col) = (0u32, 0u32, 0u32, 0u32);
+    let (mut line, mut col) = (0u32, 0u32);
     for t in &tokens.data {
         line = line
             .checked_add(t.delta_line)
@@ -1281,36 +1689,32 @@ fn editor_tokens(
         } else {
             t.delta_start
         };
-        let text = lines
-            .get(line as usize)
-            .ok_or_else(|| anyhow::anyhow!("Invalid semantic token line"))?;
-        let start = encoding.offset(text, Position::new(0, col))?;
-        let end = encoding.offset(
-            text,
-            Position::new(
-                0,
-                col.checked_add(t.length)
-                    .ok_or_else(|| anyhow::anyhow!("Invalid semantic token"))?,
-            ),
-        )?;
-        let start = Encoding::Utf32.position(text, start)?;
-        let end = Encoding::Utf32.position(text, end)?;
-        out.push(SemanticToken {
-            delta_line: line - old_line,
-            delta_start: if line == old_line {
-                start.character - old_col
-            } else {
-                start.character
-            },
-            length: end.character - start.character,
-            token_type: t.token_type,
-            token_modifiers_bitset: t.token_modifiers_bitset,
-        });
-        old_line = line;
-        old_col = start.character;
+        let Some(name) = names.get(t.token_type as usize) else {
+            continue;
+        };
+        let line_idx = line as usize;
+        let Some(&line_start) = line_starts.get(line_idx) else {
+            continue;
+        };
+        let line_end = line_starts
+            .get(line_idx + 1)
+            .map_or(text.len(), |&next_s| next_s.saturating_sub(1));
+        let line_str = &text[line_start..line_end.max(line_start)];
+        let Ok(s) = encoding.offset(line_str, Position::new(0, col)) else {
+            continue;
+        };
+        let Ok(e) = encoding.offset(
+            line_str,
+            Position::new(0, col.saturating_add(t.length)),
+        ) else {
+            continue;
+        };
+        if s < e {
+            out.push(SemanticSpan {
+                range: (line_start + s)..(line_start + e),
+                name: name.clone(),
+            });
+        }
     }
-    Ok(SemanticTokens {
-        result_id: tokens.result_id.clone(),
-        data: out,
-    })
+    Ok(out)
 }

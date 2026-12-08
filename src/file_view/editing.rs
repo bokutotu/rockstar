@@ -90,8 +90,6 @@ impl FileView {
             self.jumps
                 .update(cx, |jumps, _| jumps.remap(buffer, &old, &text));
         }
-        // Buffer first: the editor's queued Change notification then sees equal
-        // text and cannot register this edit a second time.
         self.buffer.update(cx, |buffer, cx| {
             buffer.edit(
                 text.clone(),
@@ -103,12 +101,16 @@ impl FileView {
                 cx,
             )
         });
-        if self.input.read(cx).value().as_ref() != text {
-            self.set_input(&text, self.vim.cursor..self.vim.cursor, true, window, cx);
-        }
+        let (version, line_count) = {
+            let buf = self.buffer.read(cx);
+            (buf.version, buf.line_count())
+        };
+        self.last_buffer_version = version;
+        self.surface.rebuild_projection(line_count);
         self.remap_folds(&old, &text, cx);
         self.vim.column = None;
-        self.select(cx);
+        self.schedule_highlight(window, cx);
+        self.select_and_notify_lsp(window, cx);
     }
     pub(super) fn replace(
         &mut self,
@@ -124,93 +126,10 @@ impl FileView {
             cx,
         );
     }
-    pub(super) fn input_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input.read(cx).is_composing() {
-            return;
+    pub(super) fn record_committed_text(&mut self, text: &str) {
+        if let Some(change) = &mut self.change {
+            change.input.push(ReplayInput::Text(text.to_owned()));
         }
-        let entered = self.input.read(cx).value().to_string();
-        let old = self.buffer.read(cx).text.clone();
-        if old == entered {
-            return;
-        }
-        let native_cursor = self.input.read(cx).cursor();
-        if self.vim.mode.is_insert() && self.insert.is_none() {
-            self.insert = Some(InsertSession::new(self.vim.cursor.min(old.len()), 1));
-        }
-        let mut edit = difference(&old, &entered);
-        // A minimal textual diff can slide through repeated characters. Use
-        // the native insertion endpoint to recover the actual typed range.
-        if entered.len() > old.len() {
-            let inserted = entered.len() - old.len();
-            if let Some(start) = native_cursor.checked_sub(inserted) {
-                if old.is_char_boundary(start)
-                    && entered.is_char_boundary(start)
-                    && entered.is_char_boundary(native_cursor)
-                    && old[..start] == entered[..start]
-                    && old[start..] == entered[native_cursor..]
-                {
-                    edit = TextEdit {
-                        range: start..start,
-                        replacement: entered[start..native_cursor].into(),
-                    };
-                }
-            }
-        }
-        if old.len() > entered.len() {
-            let removed = old.len() - entered.len();
-            let from = native_cursor;
-            let to = from.saturating_add(removed);
-            if old.is_char_boundary(from)
-                && old.is_char_boundary(to)
-                && entered.is_char_boundary(from)
-                && old[..from] == entered[..from]
-                && old[to..] == entered[from..]
-            {
-                edit = TextEdit {
-                    range: from..to,
-                    replacement: String::new(),
-                };
-            }
-        }
-        let before = self.vim.cursor.min(old.len());
-        if let Some(session) = &mut self.insert {
-            if session.restart_at_cursor {
-                session.start = before;
-                session.restart_at_cursor = false;
-            }
-        }
-        self.record_text_edit(&old, &edit, before, true, cx);
-        let transaction = if matches!(self.vim.mode, Mode::Replace | Mode::VirtualReplace)
-            && edit.range.is_empty()
-            && !edit.replacement.is_empty()
-        {
-            plan_input(
-                &old,
-                edit.range.start,
-                &edit.replacement,
-                self.vim.mode,
-                self.indent,
-            )
-        } else {
-            EditTransaction {
-                edits: vec![edit],
-                cursor_before: before,
-                cursor_after: native_cursor,
-            }
-        };
-        if matches!(self.vim.mode, Mode::Replace | Mode::VirtualReplace) {
-            if let Some(session) = &mut self.insert {
-                if let Some(edit) = transaction.edits.first() {
-                    session.replace_undo.push(EditTransaction::replace(
-                        edit.range.start..edit.range.start + edit.replacement.len(),
-                        old[edit.range.clone()].into(),
-                        transaction.cursor_after,
-                        edit.range.start,
-                    ));
-                }
-            }
-        }
-        self.commit_transaction(transaction, window, cx);
     }
     pub(super) fn read_register(
         &self,
