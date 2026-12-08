@@ -15,6 +15,11 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          stdenv = pkgs.stdenvAdapters.useMoldLinker pkgs.stdenv;
+          rustPlatform = pkgs.makeRustPlatform {
+            inherit (pkgs) cargo rustc;
+            inherit stdenv;
+          };
           libraries = with pkgs; [
             fontconfig
             freetype
@@ -46,6 +51,8 @@
         {
           inherit
             pkgs
+            stdenv
+            rustPlatform
             libraries
             nativeBuildInputs
             fontconfigFile
@@ -59,6 +66,7 @@
         let
           inherit (configFor system)
             pkgs
+            rustPlatform
             libraries
             nativeBuildInputs
             fontconfigFile
@@ -66,7 +74,7 @@
             ;
         in
         {
-          default = pkgs.rustPlatform.buildRustPackage (
+          default = rustPlatform.buildRustPackage (
             buildEnvironment
             // {
               pname = "rockstar";
@@ -114,13 +122,14 @@
         let
           inherit (configFor system)
             pkgs
+            stdenv
             libraries
             nativeBuildInputs
             buildEnvironment
             ;
         in
         {
-          default = pkgs.mkShell (
+          default = (pkgs.mkShell.override { inherit stdenv; }) (
             buildEnvironment
             // {
               packages = with pkgs; [
