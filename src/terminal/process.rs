@@ -197,6 +197,7 @@ impl Process {
             term: Term::new(Default::default(), &size, proxy),
             size,
             exit: None,
+            generation: 0,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (commands, receiver) = mpsc::sync_channel(128);
@@ -227,7 +228,9 @@ impl Process {
                     let _ = child.child.wait();
                 }
                 if let Err(error) = result {
-                    worker_screen.lock().unwrap().exit = Some(format!("Terminal error: {error:#}"));
+                    let mut screen = worker_screen.lock().unwrap();
+                    screen.exit = Some(format!("Terminal error: {error:#}"));
+                    screen.generation = screen.generation.wrapping_add(1);
                 }
                 let _ = events_tx.try_send(Event::Wakeup);
             });
@@ -266,6 +269,7 @@ impl Process {
             term,
             size,
             exit: None,
+            generation: 0,
         }));
         let (commands, _receiver) = mpsc::sync_channel(16);
         Self {
@@ -342,6 +346,7 @@ fn run(
                     let mut screen = screen.lock().unwrap();
                     screen.term.resize(size);
                     screen.size = size;
+                    screen.generation = screen.generation.wrapping_add(1);
                     let _ = events.try_send(Event::Wakeup);
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -372,7 +377,9 @@ fn run(
                         break;
                     }
                     Ok(n) => {
-                        parser.advance(&mut screen.lock().unwrap().term, &buffer[..n]);
+                        let mut screen = screen.lock().unwrap();
+                        parser.advance(&mut screen.term, &buffer[..n]);
+                        screen.generation = screen.generation.wrapping_add(1);
                         changed = true;
                         if i == 15 {
                             more_output = true;
@@ -407,10 +414,16 @@ fn run(
                     if n == 0 {
                         break;
                     }
-                    parser.advance(&mut screen.lock().unwrap().term, &buffer[..n]);
+                    let mut screen = screen.lock().unwrap();
+                    parser.advance(&mut screen.term, &buffer[..n]);
+                    screen.generation = screen.generation.wrapping_add(1);
                 }
             }
-            screen.lock().unwrap().exit = Some(format!("Exited: {status}"));
+            {
+                let mut screen = screen.lock().unwrap();
+                screen.exit = Some(format!("Exited: {status}"));
+                screen.generation = screen.generation.wrapping_add(1);
+            }
             let _ = events.try_send(Event::Wakeup);
             break;
         }

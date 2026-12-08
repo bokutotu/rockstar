@@ -71,6 +71,7 @@ pub(super) struct Screen {
     pub term: Term<EventProxy>,
     pub size: Size,
     pub exit: Option<String>,
+    pub generation: u64,
 }
 impl Screen {
     /// Scroll offsets belong to views, not the shared terminal emulator.

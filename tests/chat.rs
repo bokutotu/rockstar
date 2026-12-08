@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use rockstar::{
     HeadlessHooks,
-    agent::{self, AgentBackend, AgentEvent, Message, OpenedChat},
+    agent::{self, AgentBackend, AgentEvent, ContextUsage, Message, OpenedChat},
 };
 
 fn sample_messages(count: usize, prefix: &str) -> Vec<Message> {
@@ -261,4 +261,74 @@ fn streaming_and_history_updates_respect_follow_state(cx: &mut TestAppContext) {
         assert!(window.try_find(("message", 0usize)).is_none());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn coalesced_streaming_deltas_and_context_usage_work(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("chat-coalesce");
+    let (hooks, backends) = hooks_with_chats(vec![vec![Message::User("q".into())]]);
+    let window = common::open_app_sized(&ws.dir, hooks, 640., 480., cx);
+    common::run_command(window, "pi", cx);
+
+    let events = backends.lock().unwrap()[0].events.clone();
+    events.try_send(AgentEvent::AssistantStarted).unwrap();
+    let mut expected = String::new();
+    for i in 0..70 {
+        let part = format!("c{i} ");
+        expected.push_str(&part);
+        events
+            .try_send(AgentEvent::AssistantTextDelta(part))
+            .unwrap();
+    }
+    events
+        .try_send(AgentEvent::ContextUsageUpdated(Some(ContextUsage {
+            used_tokens: 25_000,
+            limit_tokens: 100_000,
+        })))
+        .unwrap();
+    events
+        .try_send(AgentEvent::AssistantFinished(expected.clone()))
+        .unwrap();
+    common::settle(window, cx);
+
+    common::input(window, "yy", cx);
+    cx.update(|cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(expected)
+        );
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("context-usage").label(),
+            Some("Context: 75% left · 75k / 100k tokens")
+        );
+    })
+    .unwrap();
+
+    // Remove an empty streamed turn, then replace a subsequent streamed turn.
+    events.try_send(AgentEvent::AssistantStarted).unwrap();
+    events
+        .try_send(AgentEvent::AssistantTextDelta("drop".into()))
+        .unwrap();
+    events
+        .try_send(AgentEvent::AssistantFinished(String::new()))
+        .unwrap();
+    events.try_send(AgentEvent::AssistantStarted).unwrap();
+    events
+        .try_send(AgentEvent::AssistantTextDelta("v1".into()))
+        .unwrap();
+    common::settle(window, cx);
+    events
+        .try_send(AgentEvent::AssistantFinished("v2".into()))
+        .unwrap();
+    common::settle(window, cx);
+
+    common::input(window, "yy", cx);
+    cx.update(|cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("v2".to_string())
+        );
+    });
 }

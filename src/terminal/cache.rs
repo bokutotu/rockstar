@@ -9,15 +9,35 @@ use alacritty_terminal::{
         cell::{Cell, Flags},
         color::COUNT,
     },
-    vte::ansi::{CursorShape, NamedColor, Rgb},
+    vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
 use gpui_kit::{
     App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Point, ShapedLine, SharedString, Size,
     StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
 };
-use std::ops::Range;
+use std::{
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash as _, Hasher as _},
+    ops::Range,
+    rc::Rc,
+};
 
 type Selection = Option<((usize, usize), (usize, usize))>;
+
+const MAX_GLYPH_CACHE: usize = 4096;
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum CellText {
+    Char(char),
+    Cluster(Box<str>),
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct GlyphKey {
+    text: CellText,
+    rgb: [u8; 3],
+    style_bits: u8,
+}
 
 struct BackgroundRun {
     columns: Range<usize>,
@@ -27,9 +47,10 @@ struct BackgroundRun {
 #[derive(Default)]
 struct CachedRow {
     cells: Vec<Cell>,
+    hash: u64,
     text: String,
     backgrounds: Vec<BackgroundRun>,
-    glyphs: Vec<(usize, ShapedLine)>,
+    glyphs: Vec<(usize, Rc<ShapedLine>)>,
     prepared: bool,
 }
 
@@ -37,6 +58,8 @@ pub(super) struct RenderCache {
     rows: Vec<CachedRow>,
     palette: [Rgb; COUNT],
     font: Option<(Font, Pixels)>,
+    glyph_cache: HashMap<GlyphKey, Rc<ShapedLine>>,
+    last_sync: Option<(u64, usize, Hsla, Hsla)>,
     pub text: SharedString,
     pub cell: Size<Pixels>,
     pub cursor: TermPoint,
@@ -50,6 +73,8 @@ impl Default for RenderCache {
             rows: Vec::new(),
             palette: [Rgb { r: 0, g: 0, b: 0 }; COUNT],
             font: None,
+            glyph_cache: HashMap::new(),
+            last_sync: None,
             text: "".into(),
             cell: size(px(8.), px(16.)),
             cursor: TermPoint::new(Line(0), Column(0)),
@@ -63,6 +88,13 @@ impl RenderCache {
     /// Borrow the emulator only while comparing/copying changed rows. Text
     /// shaping and painting never hold the PTY worker's screen lock.
     pub fn sync(&mut self, screen: &Screen, scroll: usize, foreground: Hsla, background: Hsla) {
+        let scroll = scroll.min(screen.term.history_size());
+        let sync_key = (screen.generation, scroll, foreground, background);
+        if self.last_sync == Some(sync_key) {
+            return;
+        }
+        self.last_sync = Some(sync_key);
+
         let palette = screen::palette(screen.term.colors(), foreground, background);
         if self.palette != palette {
             self.palette = palette;
@@ -71,19 +103,76 @@ impl RenderCache {
             }
         }
         let count = screen.term.screen_lines();
-        let mut text_changed = self.rows.len() != count;
-        self.rows.resize_with(count, CachedRow::default);
-        for (index, row) in self.rows.iter_mut().enumerate() {
-            let cells = screen.row(index, scroll);
-            if row.cells != cells {
-                row.cells.clear();
-                row.cells.extend_from_slice(cells);
-                row.text = screen::row_text(cells);
-                row.prepared = false;
-                text_changed = true;
+        let same_count = self.rows.len() == count;
+        let all_match_in_place = same_count
+            && self
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(index, row)| row.cells == screen.row(index, scroll));
+
+        if !all_match_in_place {
+            let mut old_rows: Vec<Option<CachedRow>> =
+                std::mem::take(&mut self.rows).into_iter().map(Some).collect();
+            let mut next_rows: Vec<Option<CachedRow>> = (0..count).map(|_| None).collect();
+            let mut unmatched = Vec::new();
+            for index in 0..count {
+                let cells = screen.row(index, scroll);
+                if old_rows
+                    .get(index)
+                    .and_then(|slot| slot.as_ref())
+                    .is_some_and(|row| row.cells == cells)
+                {
+                    next_rows[index] = old_rows[index].take();
+                } else {
+                    unmatched.push(index);
+                }
             }
-        }
-        if text_changed {
+            if !unmatched.is_empty() {
+                // Pool remaining old rows by content hash so scrolling reuses
+                // prepared rows (glyphs, backgrounds, text) instead of reshaping.
+                let mut pool: HashMap<u64, Vec<usize>> = HashMap::with_capacity(old_rows.len());
+                for (old_index, slot) in old_rows.iter().enumerate() {
+                    if let Some(row) = slot {
+                        pool.entry(row.hash).or_default().push(old_index);
+                    }
+                }
+                let mut still_unmatched = Vec::new();
+                for index in unmatched {
+                    let cells = screen.row(index, scroll);
+                    let hash = hash_cells(cells);
+                    let reused = pool.get_mut(&hash).and_then(|bucket| {
+                        let pos = bucket.iter().position(|&old_idx| {
+                            old_rows[old_idx]
+                                .as_ref()
+                                .is_some_and(|row| row.cells == cells)
+                        })?;
+                        let old_idx = bucket.swap_remove(pos);
+                        old_rows[old_idx].take()
+                    });
+                    if let Some(row) = reused {
+                        next_rows[index] = Some(row);
+                    } else {
+                        still_unmatched.push((index, hash));
+                    }
+                }
+                let mut spares = old_rows.into_iter().flatten();
+                for (index, hash) in still_unmatched {
+                    let cells = screen.row(index, scroll);
+                    let mut row = spares.next().unwrap_or_default();
+                    row.cells.clear();
+                    row.cells.extend_from_slice(cells);
+                    row.hash = hash;
+                    row.text = screen::row_text(cells);
+                    row.prepared = false;
+                    next_rows[index] = Some(row);
+                }
+            }
+            self.rows = next_rows
+                .into_iter()
+                .map(|row| row.expect("every viewport row populated"))
+                .collect();
+
             let capacity = self.rows.iter().map(|row| row.text.len() + 1).sum();
             let mut text = String::with_capacity(capacity);
             for (index, row) in self.rows.iter().enumerate() {
@@ -118,14 +207,14 @@ impl RenderCache {
     }
 
     pub fn paint_cursor_glyph(
-        &self,
+        &mut self,
         origin: Point<Pixels>,
         font: Font,
         font_size: Pixels,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(cell) = self.cursor_cell() else {
+        let Some(cell) = self.cursor_cell().cloned() else {
             return;
         };
         if (cell.c == ' '
@@ -138,15 +227,60 @@ impl RenderCache {
         {
             return;
         }
-        let mut text = cell.c.to_string();
-        if let Some(zero) = cell.zerowidth() {
-            text.extend(zero);
-        }
-        let run = text_run(text.len(), font, self.background(), cell.flags);
-        let line = window
-            .text_system()
-            .shape_line(text.into(), font_size, &[run], None);
+        let bg_rgb = self.palette[NamedColor::Background as usize];
+        let flags = cell.flags - Flags::DIM;
+        let line = self.shape_cell_glyph(&cell, bg_rgb, flags, &font, font_size, window);
         let _ = line.paint(origin, self.cell.height, TextAlign::Left, None, window, cx);
+    }
+
+    fn shape_cell_glyph(
+        &mut self,
+        cell: &Cell,
+        fg_rgb: Rgb,
+        flags: Flags,
+        font: &Font,
+        font_size: Pixels,
+        window: &mut Window,
+    ) -> Rc<ShapedLine> {
+        let cell_text = match cell.zerowidth() {
+            Some(zero) if !zero.is_empty() => {
+                let mut text = String::with_capacity(cell.c.len_utf8() + zero.len() * 4);
+                text.push(cell.c);
+                text.extend(zero);
+                CellText::Cluster(text.into_boxed_str())
+            }
+            _ => CellText::Char(cell.c),
+        };
+        let key = GlyphKey {
+            text: cell_text,
+            rgb: [fg_rgb.r, fg_rgb.g, fg_rgb.b],
+            style_bits: glyph_style_bits(flags),
+        };
+        if let Some(cached) = self.glyph_cache.get(&key) {
+            return cached.clone();
+        }
+        let mut fg = to_color(fg_rgb);
+        if flags.contains(Flags::DIM) {
+            fg.a *= 0.65;
+        }
+        let shared: SharedString = match &key.text {
+            CellText::Char(c) => {
+                let mut buf = [0u8; 4];
+                c.encode_utf8(&mut buf).to_owned().into()
+            }
+            CellText::Cluster(s) => s.as_ref().to_owned().into(),
+        };
+        let run = text_run(shared.len(), font.clone(), fg, flags);
+        let shaped = Rc::new(
+            window
+                .text_system()
+                .shape_line(shared, font_size, &[run], None),
+        );
+        if self.glyph_cache.len() >= MAX_GLYPH_CACHE {
+            self.glyph_cache.clear();
+        }
+        self.glyph_cache.insert(key, shaped.clone());
+        shaped
     }
 
     pub fn prepare(&mut self, font: Font, font_size: Pixels, window: &mut Window) {
@@ -167,12 +301,14 @@ impl RenderCache {
                 (font_size * 1.5).ceil(),
             );
             self.font = Some((font.clone(), font_size));
+            self.glyph_cache.clear();
             for row in &mut self.rows {
                 row.prepared = false;
             }
         }
         let default_background = self.palette[NamedColor::Background as usize];
-        for row in &mut self.rows {
+        let mut rows = std::mem::take(&mut self.rows);
+        for row in &mut rows {
             if row.prepared {
                 continue;
             }
@@ -205,25 +341,14 @@ impl RenderCache {
                 {
                     continue;
                 }
-                let mut text = cell.c.to_string();
-                if let Some(zero) = cell.zerowidth() {
-                    text.extend(zero);
-                }
-                let mut fg = to_color(screen::color(
-                    if inverse { cell.bg } else { cell.fg },
-                    &self.palette,
-                ));
-                if cell.flags.contains(Flags::DIM) {
-                    fg.a *= 0.65;
-                }
-                let run = text_run(text.len(), font.clone(), fg, cell.flags);
-                let line = window
-                    .text_system()
-                    .shape_line(text.into(), font_size, &[run], None);
+                let fg_rgb = screen::color(if inverse { cell.bg } else { cell.fg }, &self.palette);
+                let line =
+                    self.shape_cell_glyph(cell, fg_rgb, cell.flags, &font, font_size, window);
                 row.glyphs.push((column, line));
             }
             row.prepared = true;
         }
+        self.rows = rows;
     }
 
     pub fn paint(
@@ -327,4 +452,50 @@ fn text_run(len: usize, mut font: Font, color: Hsla, flags: Flags) -> TextRun {
 
 fn to_color(value: Rgb) -> Hsla {
     rgb((value.r as u32) << 16 | (value.g as u32) << 8 | value.b as u32).into()
+}
+
+fn glyph_style_bits(flags: Flags) -> u8 {
+    let mut bits = 0u8;
+    if flags.contains(Flags::BOLD) {
+        bits |= 1 << 0;
+    }
+    if flags.contains(Flags::ITALIC) {
+        bits |= 1 << 1;
+    }
+    if flags.contains(Flags::DIM) {
+        bits |= 1 << 2;
+    }
+    if flags.intersects(Flags::ALL_UNDERLINES) {
+        bits |= 1 << 3;
+    }
+    if flags.contains(Flags::UNDERCURL) {
+        bits |= 1 << 4;
+    }
+    if flags.contains(Flags::STRIKEOUT) {
+        bits |= 1 << 5;
+    }
+    bits
+}
+
+fn hash_color(color: Color, hasher: &mut impl std::hash::Hasher) {
+    match color {
+        Color::Spec(rgb) => (0u8, rgb.r, rgb.g, rgb.b).hash(hasher),
+        Color::Indexed(index) => (1u8, index).hash(hasher),
+        Color::Named(name) => (2u8, name as u16).hash(hasher),
+    }
+}
+
+fn hash_cells(cells: &[Cell]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    cells.len().hash(&mut hasher);
+    for cell in cells {
+        cell.c.hash(&mut hasher);
+        cell.flags.bits().hash(&mut hasher);
+        hash_color(cell.fg, &mut hasher);
+        hash_color(cell.bg, &mut hasher);
+        if let Some(zero) = cell.zerowidth() {
+            zero.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }

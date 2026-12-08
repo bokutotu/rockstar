@@ -4,6 +4,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityId, Focusable as _, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, View, Window,
+    base::TestSupportExt as _,
     component::{
         ActiveTheme as _, WindowExt as _,
         input::{Enter, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
@@ -95,11 +96,24 @@ impl ComposerView {
         let hint = input_hint(*cx.global::<Mode>(), session.read(cx).kind);
         let input = cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder(hint));
         observe_ime_position(&input, window, cx).detach();
-        let draft = session.read(cx).draft.clone();
+        let (draft, mut last_kind, mut last_usage) = {
+            let s = session.read(cx);
+            (s.draft.clone(), s.kind, s.context_usage)
+        };
+        let mut last_draft = draft.clone();
         input.update(cx, |input, cx| input.set_value(draft, window, cx));
-        cx.observe_in(&session, window, |this, session, window, cx| {
-            let draft = session.read(cx).draft.clone();
-            if this.input.read(cx).value() != draft {
+        cx.observe_in(&session, window, move |this, session, window, cx| {
+            let s = session.read(cx);
+            let draft_changed = s.draft != last_draft;
+            let footer_changed = s.kind != last_kind || s.context_usage != last_usage;
+            if !draft_changed && !footer_changed {
+                return;
+            }
+            let draft = s.draft.clone();
+            last_draft = draft.clone();
+            last_kind = s.kind;
+            last_usage = s.context_usage;
+            if draft_changed && this.input.read(cx).value() != draft {
                 this.input.update(cx, |input, cx| {
                     let mut selection = input.selected_range();
                     let previous = input.value();
@@ -113,8 +127,9 @@ impl ComposerView {
                     input.set_selected_range(selection, cx);
                 });
             }
-            // The footer also depends on session state, even when the draft is unchanged.
-            cx.notify();
+            if footer_changed {
+                cx.notify();
+            }
         })
         .detach();
         cx.subscribe_in(&session, window, |this, session, change, window, cx| {
@@ -449,7 +464,8 @@ impl View for Composer {
                         .text_xs()
                         .text_right()
                         .text_color(cx.theme().muted_foreground)
-                        .child(context_usage),
+                        .child(context_usage)
+                        .test_support(),
                 )
                 .children(state.render_mention(cx))
         })

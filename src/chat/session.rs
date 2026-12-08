@@ -47,8 +47,33 @@ impl ChatSession {
             messages,
         } = opened;
         let events = agent.take_results().expect("session owns agent events");
+        const MAX_COALESCED_DELTAS: usize = 64;
         let task = cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = events.recv().await {
+            let mut pending: Option<AgentEvent> = None;
+            loop {
+                let event = match pending.take() {
+                    Some(event) => event,
+                    None => match events.recv().await {
+                        Ok(event) => event,
+                        Err(_) => break,
+                    },
+                };
+                let event = match event {
+                    AgentEvent::AssistantTextDelta(mut text) => {
+                        for _ in 0..MAX_COALESCED_DELTAS {
+                            match events.try_recv() {
+                                Ok(AgentEvent::AssistantTextDelta(more)) => text.push_str(&more),
+                                Ok(other) => {
+                                    pending = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        AgentEvent::AssistantTextDelta(text)
+                    }
+                    other => other,
+                };
                 if this
                     .update_in(cx, |this, window, cx| this.apply_event(event, window, cx))
                     .is_err()

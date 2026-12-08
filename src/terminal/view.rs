@@ -26,6 +26,7 @@ pub(crate) struct TerminalView {
     preedit: String,
     preedit_selection: Range<usize>,
     cache: RenderCache,
+    visible: bool,
 }
 
 impl TerminalView {
@@ -35,14 +36,27 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         // Repaint cached panes so entering Insert registers the text input handler again.
-        cx.observe_global::<Mode>(|_, cx| cx.notify()).detach();
-        cx.observe_in(&session, window, |_, _, _, cx| cx.notify())
-            .detach();
+        cx.observe_global::<Mode>(|this, cx| {
+            if this.visible {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_in(&session, window, |this, _, _, cx| {
+            if this.visible {
+                cx.notify();
+            }
+        })
+        .detach();
         let focus = cx.focus_handle();
         cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
         cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
-        cx.observe_window_activation(window, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_activation(window, |this, _, cx| {
+            if this.visible {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             session,
             focus,
@@ -54,6 +68,16 @@ impl TerminalView {
             preedit: String::new(),
             preedit_selection: 0..0,
             cache: RenderCache::default(),
+            visible: true,
+        }
+    }
+
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible != visible {
+            self.visible = visible;
+            if visible {
+                cx.notify();
+            }
         }
     }
 

@@ -11,42 +11,41 @@ use crate::{
     markdown::{LinkHandler, MarkdownContent},
 };
 
-pub(super) enum ChatMessage {
-    User(MarkdownContent),
-    Assistant(MarkdownContent),
+pub(super) struct ChatMessage {
+    is_user: bool,
+    content: MarkdownContent,
 }
 
 impl ChatMessage {
     pub(super) fn new(message: Message, base: &Path, cx: &mut App) -> Self {
-        match message {
-            Message::User(text) => Self::User(MarkdownContent::new(&text, base, cx)),
-            Message::Assistant(text) => Self::Assistant(MarkdownContent::new(&text, base, cx)),
+        let (is_user, text) = match message {
+            Message::User(text) => (true, text),
+            Message::Assistant(text) => (false, text),
+        };
+        Self {
+            is_user,
+            content: MarkdownContent::new(&text, base, cx),
         }
     }
 
     pub(super) fn append_text(&mut self, text: &str, cx: &mut App) {
-        let (Self::User(content) | Self::Assistant(content)) = self;
-        content.append_text(text, cx);
+        self.content.append_text(text, cx);
     }
 
     pub(super) fn set_text(&mut self, text: &str, cx: &mut App) {
-        let (Self::User(content) | Self::Assistant(content)) = self;
-        content.set_text(text, cx);
+        self.content.set_text(text, cx);
     }
 
     pub(super) fn set_visible(&self, visible: bool, cx: &mut App) {
-        let (Self::User(content) | Self::Assistant(content)) = self;
-        content.set_visible(visible, cx);
+        self.content.set_visible(visible, cx);
     }
 
     pub(super) fn shutdown(&self, cx: &mut App) {
-        let (Self::User(content) | Self::Assistant(content)) = self;
-        content.shutdown(cx);
+        self.content.shutdown(cx);
     }
 
     pub(super) fn document(&self) -> &Entity<TextViewState> {
-        let (Self::User(content) | Self::Assistant(content)) = self;
-        content.document()
+        self.content.document()
     }
 
     pub(super) fn view(
@@ -56,9 +55,10 @@ impl ChatMessage {
         on_link: LinkHandler,
         cx: &App,
     ) -> impl IntoElement + use<> {
-        let (label, color, markdown) = match self {
-            Self::User(markdown) => ("You", rgb(0x2563eb), markdown),
-            Self::Assistant(markdown) => ("Assistant", rgb(0x0f766e), markdown),
+        let (label, color) = if self.is_user {
+            ("You", rgb(0x2563eb))
+        } else {
+            ("Assistant", rgb(0x0f766e))
         };
         div()
             .id(("message", index))
@@ -79,7 +79,7 @@ impl ChatMessage {
                     .text_color(color)
                     .child(label),
             )
-            .child(markdown.view(Some(on_link)))
+            .child(self.content.view(Some(on_link)))
             .test_support()
     }
 }

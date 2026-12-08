@@ -184,6 +184,7 @@ impl Pane {
             })
             .clone();
         self.content = PaneContent::Terminal(view);
+        self.set_content_visible(true, cx);
         cx.emit(PanelEvent::LayoutChanged);
         cx.notify();
     }
@@ -237,6 +238,9 @@ impl Pane {
                 view.update(cx, |view, cx| view.set_media_visible(visible, cx))
             }
             PaneContent::Diff(view) => view.update(cx, |view, cx| view.set_visible(visible, cx)),
+            PaneContent::Terminal(view) => {
+                view.update(cx, |view, cx| view.set_visible(visible, cx))
+            }
             _ => {}
         }
     }

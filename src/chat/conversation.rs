@@ -1,11 +1,12 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use gpui_kit::{
-    Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, Keystroke, ListAlignment,
-    ListOffset, ListState, ParentElement as _, Pixels, Render, Styled as _, Subscription, Window,
-    base::TestSupportExt as _, div, list, prelude::FluentBuilder as _, px,
+    Context, Entity, EntityId, EventEmitter, InteractiveElement as _, IntoElement, Keystroke,
+    ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, Styled as _,
+    Subscription, Window, base::TestSupportExt as _, div, list, prelude::FluentBuilder as _, px,
 };
 
 use crate::{agent::Message, markdown::{LinkHandler, OpenLink}, mode::Mode};
@@ -33,6 +34,7 @@ struct MessageEntry {
 /// Markdown rendering and scroll state belong to a pane, not to the session.
 pub(super) struct ConversationView {
     messages: Vec<MessageEntry>,
+    doc_indices: HashMap<EntityId, usize>,
     list: ListState,
     /// None follows the latest message; a cursor pauses automatic scrolling.
     current: Option<usize>,
@@ -46,13 +48,23 @@ impl ConversationView {
         cx.on_release(|this, cx| {
             for entry in &this.messages { entry.message.shutdown(cx); }
         }).detach();
-        cx.observe_global::<Mode>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<Mode>(|this, cx| {
+            if this.visible {
+                cx.notify();
+            }
+        })
+        .detach();
         let messages: Vec<_> = session
             .read(cx)
             .messages
             .clone()
             .into_iter()
             .map(|message| Self::make_entry(message, base, true, cx))
+            .collect();
+        let doc_indices: HashMap<_, _> = messages
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.message.document().entity_id(), index))
             .collect();
         let list = ListState::new(messages.len(), ListAlignment::Top, OVERDRAW);
         let weak = cx.entity().downgrade();
@@ -63,6 +75,7 @@ impl ConversationView {
             });
         });
         cx.subscribe(session, |this, _, change, cx| {
+            let mut list_mutated = true;
             match change {
                 ConversationChange::Reset(messages) => {
                     for entry in &this.messages { entry.message.shutdown(cx); }
@@ -73,6 +86,12 @@ impl ConversationView {
                         .cloned()
                         .map(|message| Self::make_entry(message, &base, visible, cx))
                         .collect();
+                    this.doc_indices.clear();
+                    this.doc_indices.reserve(this.messages.len());
+                    for (index, entry) in this.messages.iter().enumerate() {
+                        this.doc_indices
+                            .insert(entry.message.document().entity_id(), index);
+                    }
                     this.list.reset(this.messages.len());
                     this.current = None;
                     this.pending_scroll = Some(ScrollTarget::End);
@@ -81,7 +100,10 @@ impl ConversationView {
                     let index = this.messages.len();
                     let base = this.base.clone();
                     let visible = this.visible;
-                    this.messages.push(Self::make_entry(message.clone(), &base, visible, cx));
+                    let entry = Self::make_entry(message.clone(), &base, visible, cx);
+                    this.doc_indices
+                        .insert(entry.message.document().entity_id(), index);
+                    this.messages.push(entry);
                     if index > 0 {
                         // The previous last message now renders a bottom gap.
                         this.list.remeasure_items(index - 1..index);
@@ -90,15 +112,24 @@ impl ConversationView {
                 }
                 ConversationChange::AppendText(index, text) => {
                     this.messages[*index].message.append_text(text, cx);
-                    this.list.remeasure_items(*index..*index + 1);
+                    // The document observer remeasures and follows once the update commits.
+                    list_mutated = false;
                 }
                 ConversationChange::Replace(index, message) => {
                     let (Message::User(text) | Message::Assistant(text)) = message;
                     this.messages[*index].message.set_text(text, cx);
-                    this.list.remeasure_items(*index..*index + 1);
+                    // Identical text is a no-op; actual changes notify via the document observer.
+                    list_mutated = false;
                 }
                 ConversationChange::Remove(index) => {
-                    this.messages.remove(*index).message.shutdown(cx);
+                    let removed = this.messages.remove(*index);
+                    this.doc_indices
+                        .remove(&removed.message.document().entity_id());
+                    removed.message.shutdown(cx);
+                    for (offset, entry) in this.messages[*index..].iter().enumerate() {
+                        this.doc_indices
+                            .insert(entry.message.document().entity_id(), *index + offset);
+                    }
                     this.list.splice(*index..*index + 1, 0);
                     if *index == this.messages.len() && *index > 0 {
                         // The new last message drops its bottom gap.
@@ -116,14 +147,17 @@ impl ConversationView {
                     }
                 }
             }
-            if this.current.is_none() {
-                this.pending_scroll = Some(ScrollTarget::End);
+            if list_mutated {
+                if this.current.is_none() {
+                    this.pending_scroll = Some(ScrollTarget::End);
+                }
+                cx.notify();
             }
-            cx.notify();
         })
         .detach();
         Self {
             messages,
+            doc_indices,
             list,
             current: None,
             pending_scroll: Some(ScrollTarget::End),
@@ -143,11 +177,7 @@ impl ConversationView {
         let document = message.document().clone();
         let document_id = document.entity_id();
         let _document = cx.observe(&document, move |this, _, cx| {
-            if let Some(index) = this
-                .messages
-                .iter()
-                .position(|entry| entry.message.document().entity_id() == document_id)
-            {
+            if let Some(&index) = this.doc_indices.get(&document_id) {
                 this.list.remeasure_items(index..index + 1);
                 if this.current.is_none() {
                     this.pending_scroll = Some(ScrollTarget::End);
@@ -244,8 +274,12 @@ impl ConversationView {
     }
 
     pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let changed = self.visible != visible;
         self.visible = visible;
         for entry in &self.messages { entry.message.set_visible(visible, cx); }
+        if changed && visible {
+            cx.notify();
+        }
     }
 }
 

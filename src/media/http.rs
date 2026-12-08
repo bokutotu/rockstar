@@ -6,9 +6,49 @@ use gpui_kit::{
     BackgroundExecutor,
     http_client::{self, AsyncBody, HttpClient, RedirectPolicy, RequestTimeout},
 };
-use std::{future::Future, io::Read as _, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io::Read as _,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 const MAX_BODY: u64 = 64 * 1024 * 1024;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
+static DEFAULT_FOLLOW_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+static DEFAULT_NO_FOLLOW_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+
+fn build_client(follow: bool, timeout: Duration) -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(10).min(timeout))
+        .redirect(if follow {
+            reqwest::redirect::Policy::limited(10)
+        } else {
+            reqwest::redirect::Policy::none()
+        })
+        .user_agent("Rockstar/0.1")
+        .build()?)
+}
+
+fn client_for(follow: bool, timeout: Duration) -> Result<reqwest::blocking::Client> {
+    if timeout == DEFAULT_TIMEOUT {
+        let slot = if follow {
+            &DEFAULT_FOLLOW_CLIENT
+        } else {
+            &DEFAULT_NO_FOLLOW_CLIENT
+        };
+        if let Some(client) = slot.get() {
+            return Ok(client.clone());
+        }
+        let client = build_client(follow, timeout)?;
+        let _ = slot.set(client.clone());
+        return Ok(client);
+    }
+    build_client(follow, timeout)
+}
 
 pub(crate) struct MediaHttpClient {
     executor: BackgroundExecutor,
@@ -51,17 +91,8 @@ impl HttpClient for MediaHttpClient {
                     let timeout = parts
                         .extensions
                         .get::<RequestTimeout>()
-                        .map_or(Duration::from_secs(15), |timeout| timeout.0);
-                    let client = reqwest::blocking::Client::builder()
-                        .timeout(timeout)
-                        .connect_timeout(Duration::from_secs(10).min(timeout))
-                        .redirect(if follow {
-                            reqwest::redirect::Policy::limited(10)
-                        } else {
-                            reqwest::redirect::Policy::none()
-                        })
-                        .user_agent("Rockstar/0.1")
-                        .build()?;
+                        .map_or(DEFAULT_TIMEOUT, |timeout| timeout.0);
+                    let client = client_for(follow, timeout)?;
                     let response = client
                         .request(parts.method, url)
                         .headers(parts.headers)

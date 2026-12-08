@@ -104,9 +104,22 @@ impl MediaPlugin {
     /// Only full replacements need reconciliation. Appending text cannot
     /// change an already complete tag or the source offset of an earlier one.
     pub fn reconcile(&self, source: &str, cx: &mut App) {
+        let has_media_tag = contains_media_tag(source);
+        if !has_media_tag {
+            let cache = self.cache.lock().unwrap();
+            if cache.views.is_empty()
+                && cache.suppressed.is_empty()
+                && cache.images.is_empty()
+                && cache.data_images.is_empty()
+            {
+                return;
+            }
+        }
         let mut live = HashSet::new();
-        let root = gpui_kit::base::parse_mdast(source, &::markdown::ParseOptions::gfm());
-        collect_keys(&root, source, &mut live);
+        if has_media_tag {
+            let root = gpui_kit::base::parse_mdast(source, &::markdown::ParseOptions::gfm());
+            collect_keys(&root, source, &mut live);
+        }
         let removed = {
             let mut cache = self.cache.lock().unwrap();
             let keys = cache
@@ -396,11 +409,21 @@ fn has_media(node: &Handle) -> bool {
     matches!(tag(node), Some("audio" | "video")) || node.children.borrow().iter().any(has_media)
 }
 
+/// Sound ASCII check proving that neither `<audio` nor `<video` occurs anywhere
+/// in the input (HTML5 tag names start immediately after `<`).
+fn contains_media_tag(text: &str) -> bool {
+    text.as_bytes().windows(6).any(|window| {
+        window[0] == b'<'
+            && (window[1..].eq_ignore_ascii_case(b"audio")
+                || window[1..].eq_ignore_ascii_case(b"video"))
+    })
+}
+
 /// HTML5 parsing accepts quoted/unquoted attributes, character references,
 /// uppercase tags and <source> children. Non-media content is retained rather
 /// than dropped when several elements share a CommonMark raw-HTML block.
 fn parse_html(html: &str) -> Option<Vec<Part>> {
-    if !html.contains('>') {
+    if !html.contains('>') || !contains_media_tag(html) {
         return None;
     }
     let dom = parse_document(RcDom::default(), Default::default()).one(html);
