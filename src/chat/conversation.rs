@@ -191,24 +191,40 @@ impl ConversationView {
     }
 
     pub(super) fn scroll_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
-        if *cx.global::<Mode>() != Mode::Normal
-            || key.modifiers.alt || key.modifiers.platform || key.modifiers.shift
-        {
+        use crate::keymap::{ScrollNav, ScrollOpts};
+
+        if *cx.global::<Mode>() != Mode::Normal {
             return false;
         }
+        let Some(nav) = ScrollNav::from_keystroke(
+            key,
+            ScrollOpts {
+                jk: false,
+                arrows: true,
+                ctrl_udbf: true,
+                pages: true,
+                home_end: true,
+                shift_g: false,
+            },
+        ) else {
+            return false;
+        };
         let height = self.list.viewport_bounds().size.height.max(px(24.));
-        let delta = match (key.modifiers.control, key.key.as_str()) {
-            (false, "up") => -px(24.),
-            (false, "down") => px(24.),
-            (false, "pageup") | (true, "b") => -(height * 0.9),
-            (false, "pagedown") | (true, "f") => height * 0.9,
-            (true, "u") => -(height * 0.5),
-            (true, "d") => height * 0.5,
-            (false, "home" | "end") => {
-                self.scroll_to_edge(key.key == "end", cx);
+        let delta = match nav {
+            ScrollNav::LineUp => -px(24.),
+            ScrollNav::LineDown => px(24.),
+            ScrollNav::HalfUp => -(height * 0.5),
+            ScrollNav::HalfDown => height * 0.5,
+            ScrollNav::PageUp => -(height * 0.9),
+            ScrollNav::PageDown => height * 0.9,
+            ScrollNav::Top => {
+                self.scroll_to_edge(false, cx);
                 return true;
             }
-            _ => return false,
+            ScrollNav::Bottom => {
+                self.scroll_to_edge(true, cx);
+                return true;
+            }
         };
         // Cancel a queued follow request before it reaches the next layout pass.
         self.pending_scroll = None;

@@ -89,6 +89,7 @@ fn open(workspace: WeakEntity<WorkspaceWindow>, window: &mut Window, cx: &mut Ap
             .bg(cx.theme().popover)
             .text_color(cx.theme().popover_foreground)
             .close_button(false)
+            .keyboard(false)
             .entrance(DialogEntrance::None)
             .on_ok(|_, _, _| false)
             .on_close(|_, _, cx| cx.set_global(Mode::Normal))
@@ -410,16 +411,19 @@ impl Render for CommandPaletteView {
             .flex_col()
             .gap_2()
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                if this.complete(true, window, cx) {
+                if !this.input.read(cx).is_composing() && this.complete(true, window, cx) {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
-                if this.complete(false, window, cx) {
+                if !this.input.read(cx).is_composing() && this.complete(false, window, cx) {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if this.input.read(cx).is_composing() {
+                    return;
+                }
                 if !action.secondary {
                     this.confirm(window, cx);
                 }

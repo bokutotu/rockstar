@@ -472,8 +472,10 @@ impl Render for FileView {
                     div()
                         .id("file-search")
                         .capture_action(cx.listener(|this, _: &Enter, window, cx| {
-                            this.end_search(true, window, cx);
-                            cx.stop_propagation();
+                            if !this.search.read(cx).is_composing() {
+                                this.end_search(true, window, cx);
+                                cx.stop_propagation();
+                            }
                         }))
                         .child(
                             Input::new(&self.search)

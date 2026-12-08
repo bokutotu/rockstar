@@ -122,10 +122,13 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        use crate::keymap::{Key, ScrollNav, ScrollOpts};
+
         let Some(panel) = &self.lsp_ui.documentation else {
             return false;
         };
-        if key.key == "escape" {
+        let parsed = Key::from_keystroke(key);
+        if parsed.is_vim_cancel() {
             self.close_documentation(window, cx);
             return true;
         }
@@ -137,20 +140,33 @@ impl FileView {
         {
             return false;
         }
-        if key.modifiers.control || key.modifiers.platform || key.modifiers.alt {
+        let Some(nav) = ScrollNav::from_keystroke(
+            key,
+            ScrollOpts {
+                jk: true,
+                arrows: true,
+                ctrl_udbf: true,
+                pages: true,
+                home_end: true,
+                shift_g: true,
+            },
+        ) else {
             return true;
-        }
-        let line = cx.theme().font_size * 1.5;
-        let page = panel.scroll.bounds().size.height * 0.9;
-        let delta = match text_key(key) {
-            "down" | "j" => line,
-            "up" | "k" => -line,
-            "pagedown" => page,
-            "pageup" => -page,
-            _ => return true,
         };
+        let line = cx.theme().font_size * 1.5;
+        let height = panel.scroll.bounds().size.height.max(line);
         let mut offset = panel.scroll.offset();
-        offset.y = (offset.y - delta).clamp(-panel.scroll.max_offset().y, px(0.));
+        match nav {
+            ScrollNav::LineDown => offset.y -= line,
+            ScrollNav::LineUp => offset.y += line,
+            ScrollNav::HalfDown => offset.y -= height * 0.5,
+            ScrollNav::HalfUp => offset.y += height * 0.5,
+            ScrollNav::PageDown => offset.y -= height * 0.9,
+            ScrollNav::PageUp => offset.y += height * 0.9,
+            ScrollNav::Top => offset.y = px(0.),
+            ScrollNav::Bottom => offset.y = -panel.scroll.max_offset().y,
+        }
+        offset.y = offset.y.clamp(-panel.scroll.max_offset().y, px(0.));
         panel.scroll.set_offset(offset);
         cx.notify();
         true

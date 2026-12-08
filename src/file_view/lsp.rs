@@ -978,9 +978,14 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.lsp_ui.popup.is_some() && self.lsp_ui.focus.is_focused(window) {
+        let parsed = crate::keymap::Key::from_keystroke(key);
+        if self.lsp_ui.popup.is_some() && self.lsp_ui.focus.contains_focused(window, cx) {
+            if parsed.is_cancel_alias() || key.key == "f11" {
+                self.close_lsp_popup(window, cx);
+                cx.notify();
+                return true;
+            }
             match text_key(key) {
-                "escape" | "f11" => self.close_lsp_popup(window, cx),
                 "enter" => self.accept_lsp_row(window, cx),
                 "tab" => {
                     let direction = match self.lsp_ui.popup.as_ref().map(|p| &p.content) {
@@ -1029,11 +1034,11 @@ impl FileView {
         }
         // Completion menu key handling while open in Insert mode.
         if self.vim.mode.is_insert() && self.lsp_ui.completion.is_some() {
+            if parsed.is_vim_cancel() {
+                self.dismiss_completion(cx);
+                return true;
+            }
             match key.key.as_str() {
-                "escape" => {
-                    self.dismiss_completion(cx);
-                    return true;
-                }
                 "enter" | "tab" => {
                     self.accept_completion(window, cx);
                     return true;
@@ -1113,7 +1118,7 @@ impl FileView {
                     );
                 }
             }
-            "escape" => {
+            _ if parsed.is_cancel_alias() => {
                 self.cancel_lsp_request();
                 self.dismiss_completion(cx);
                 self.dismiss_hover_popup(cx);

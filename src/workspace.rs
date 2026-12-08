@@ -4,7 +4,7 @@ use crate::{
     diff::{DiffRequest, IndexAction, LocalFilter},
     file_browser::{self, FileTree, OpenFile},
     file_buffer::FileBuffer,
-    mode::{Mode, text_key},
+    mode::Mode,
     pane::{Pane, PaneActivated, PaneContent},
 };
 use gpui_kit::{
@@ -85,9 +85,55 @@ pub(crate) struct Tab {
     list_sessions: SessionLister,
     tree: Option<Entity<FileTree>>,
     tree_visible: bool,
-    pending: String,
+    pending: crate::keymap::PendingKeys,
     previous_pane: Option<EntityId>,
 }
+
+#[derive(Clone, Copy)]
+enum WorkspaceCmd {
+    SplitBottom,
+    SplitRight,
+    FocusLeft,
+    FocusBottom,
+    FocusTop,
+    FocusRight,
+    FileFinder,
+    ToggleTree,
+    Workspaces,
+    Tabs,
+    CloseWorkspace,
+    CloseTab,
+    DiffLocalAll,
+    DiffPullRequest,
+    DiffLocalStaged,
+    DiffLocalUnstaged,
+    DiffStage,
+    DiffUnstage,
+}
+
+const WORKSPACE_CHORDS: &[(&[crate::keymap::Key], WorkspaceCmd)] = {
+    use crate::keymap::Key;
+    &[
+        (&[Key::plain('s'), Key::plain('s')], WorkspaceCmd::SplitBottom),
+        (&[Key::plain('s'), Key::plain('v')], WorkspaceCmd::SplitRight),
+        (&[Key::plain('s'), Key::plain('h')], WorkspaceCmd::FocusLeft),
+        (&[Key::plain('s'), Key::plain('j')], WorkspaceCmd::FocusBottom),
+        (&[Key::plain('s'), Key::plain('k')], WorkspaceCmd::FocusTop),
+        (&[Key::plain('s'), Key::plain('l')], WorkspaceCmd::FocusRight),
+        (&[Key::plain('\\'), Key::plain('f'), Key::plain('f')], WorkspaceCmd::FileFinder),
+        (&[Key::plain('\\'), Key::plain('f'), Key::plain('e')], WorkspaceCmd::ToggleTree),
+        (&[Key::plain('\\'), Key::plain('w'), Key::plain('w')], WorkspaceCmd::Workspaces),
+        (&[Key::plain('\\'), Key::plain('t'), Key::plain('t')], WorkspaceCmd::Tabs),
+        (&[Key::plain('\\'), Key::plain('w'), Key::plain('d')], WorkspaceCmd::CloseWorkspace),
+        (&[Key::plain('\\'), Key::plain('t'), Key::plain('d')], WorkspaceCmd::CloseTab),
+        (&[Key::plain('\\'), Key::plain('g'), Key::plain('d')], WorkspaceCmd::DiffLocalAll),
+        (&[Key::plain('\\'), Key::plain('g'), Key::plain('p')], WorkspaceCmd::DiffPullRequest),
+        (&[Key::plain('\\'), Key::plain('g'), Key::plain('i')], WorkspaceCmd::DiffLocalStaged),
+        (&[Key::plain('\\'), Key::plain('g'), Key::plain('w')], WorkspaceCmd::DiffLocalUnstaged),
+        (&[Key::plain('\\'), Key::plain('g'), Key::plain('s')], WorkspaceCmd::DiffStage),
+        (&[Key::plain('\\'), Key::plain('g'), Key::plain('u')], WorkspaceCmd::DiffUnstage),
+    ]
+};
 
 #[derive(Clone)]
 enum TabAction {
@@ -136,7 +182,7 @@ impl Tab {
             list_sessions,
             tree: None,
             tree_visible: false,
-            pending: String::new(),
+            pending: crate::keymap::PendingKeys::default(),
             previous_pane: None,
         };
         let pane = workspace.add_pane(window, cx);
@@ -875,18 +921,61 @@ impl Tab {
         cx.notify();
     }
 
+    fn execute_workspace_cmd(
+        &mut self,
+        cmd: WorkspaceCmd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            WorkspaceCmd::SplitBottom => self.split(Placement::Bottom, window, cx),
+            WorkspaceCmd::SplitRight => self.split(Placement::Right, window, cx),
+            WorkspaceCmd::FocusLeft => self.move_focus(Placement::Left, window, cx),
+            WorkspaceCmd::FocusBottom => self.move_focus(Placement::Bottom, window, cx),
+            WorkspaceCmd::FocusTop => self.move_focus(Placement::Top, window, cx),
+            WorkspaceCmd::FocusRight => self.move_focus(Placement::Right, window, cx),
+            WorkspaceCmd::FileFinder => cx.set_global(Mode::FileFinder),
+            WorkspaceCmd::ToggleTree => self.toggle_tree(window, cx),
+            WorkspaceCmd::Workspaces => cx.emit(TabAction::Workspaces),
+            WorkspaceCmd::Tabs => cx.emit(TabAction::Tabs),
+            WorkspaceCmd::CloseWorkspace => cx.emit(TabAction::CloseWorkspace),
+            WorkspaceCmd::CloseTab => cx.emit(TabAction::CloseTab),
+            WorkspaceCmd::DiffLocalAll => {
+                cx.emit(TabAction::OpenDiff(DiffRequest::Local(LocalFilter::All)))
+            }
+            WorkspaceCmd::DiffPullRequest => {
+                cx.emit(TabAction::OpenDiff(DiffRequest::PullRequest))
+            }
+            WorkspaceCmd::DiffLocalStaged => {
+                cx.emit(TabAction::OpenDiff(DiffRequest::Local(LocalFilter::Staged)))
+            }
+            WorkspaceCmd::DiffLocalUnstaged => cx.emit(TabAction::OpenDiff(DiffRequest::Local(
+                LocalFilter::Unstaged,
+            ))),
+            WorkspaceCmd::DiffStage | WorkspaceCmd::DiffUnstage => {
+                let action = if matches!(cmd, WorkspaceCmd::DiffStage) {
+                    IndexAction::Stage
+                } else {
+                    IndexAction::Unstage
+                };
+                if let Err(error) = self.update_diff_index(action, cx) {
+                    window.push_notification(Notification::error(format!("{error:#}")), cx);
+                }
+            }
+        }
+    }
+
     pub(crate) fn key(
         &mut self,
         key: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        use crate::keymap::{Key, KeyCode, KeyMatch};
+
         let mode = *cx.global::<Mode>();
-        if matches!(self.pending.as_str(), "y" | "g")
-            && (key.modifiers.control || key.modifiers.alt || key.modifiers.platform)
-        {
-            self.pending.clear();
-        }
+        let parsed = Key::from_keystroke(key);
+
         if mode == Mode::Confirm {
             return false;
         }
@@ -894,18 +983,34 @@ impl Tab {
             mode,
             Mode::CommandPalette | Mode::FileFinder | Mode::Switcher
         ) {
-            if key.key == "escape" {
+            if crate::keymap::focused_input_is_composing(window, cx) {
+                return false;
+            }
+            if parsed.is_cancel_alias() {
+                self.pending.clear();
                 cx.set_global(Mode::Normal);
                 return true;
             }
             return false;
         }
+
+        // Cancel any pending workspace chord before delegating to views so
+        // e.g. `s <C-c> sv` never leaves `s` stuck pending. Any non-plain chord
+        // key also drops a stale plain prefix.
+        if !self.pending.is_empty() && parsed.is_cancel_alias() {
+            self.pending.clear();
+            return true;
+        }
+        if !self.pending.is_empty() && !parsed.is_plain() {
+            self.pending.clear();
+        }
+
         if matches!(mode, Mode::Normal | Mode::Insert)
-            && key.key == "g"
-            && key.modifiers.control
-            && !key.modifiers.alt
-            && !key.modifiers.platform
-            && !key.modifiers.shift
+            && parsed.ctrl
+            && !parsed.alt
+            && !parsed.platform
+            && !parsed.shift
+            && parsed.code == KeyCode::Char('g')
         {
             // Use actual focus, not the last activated pane: pane activation
             // notifications can still be queued when the key arrives.
@@ -935,17 +1040,20 @@ impl Tab {
             && let Some(terminal) = &terminal
             && terminal.focus_handle(cx).contains_focused(window, cx)
         {
+            self.pending.clear();
             return terminal.update(cx, |terminal, cx| terminal.key(key, window, cx));
         }
         let file = self.panes[self.active].read(cx).file();
         let diff = self.panes[self.active].read(cx).diff();
         if matches!(mode, Mode::Search | Mode::LspPopup) {
+            self.pending.clear();
             return file.is_some_and(|file| file.update(cx, |file, cx| file.key(key, window, cx)));
         }
-        let k = text_key(key);
+
+        let plain_ch = parsed.plain_char();
         let tree_focused = self.focused_target(window, cx) == Some(FocusTarget::FileTree);
         if tree_focused && let Some(tree) = &self.tree {
-            if key.key == "escape" {
+            if parsed.is_cancel_alias() {
                 self.pending.clear();
                 self.focus_active(window, cx);
                 cx.notify();
@@ -953,107 +1061,91 @@ impl Tab {
             }
             // Workspace sequences take priority over the tree's single-key actions.
             let workspace_sequence = mode == Mode::Normal
-                && !key.modifiers.control
-                && !key.modifiers.alt
-                && !key.modifiers.platform
-                && (!self.pending.is_empty() || matches!(k, "s" | "\\"));
+                && parsed.is_plain()
+                && (!self.pending.is_empty() || matches!(plain_ch, Some('s' | '\\')));
             if !workspace_sequence {
                 return tree.update(cx, |tree, cx| tree.key(key, window, cx));
             }
         }
-        if mode == Mode::Normal && key.modifiers.control && matches!(key.key.as_str(), "n" | "p") {
+        if mode == Mode::Normal
+            && parsed.ctrl
+            && !parsed.alt
+            && !parsed.platform
+            && matches!(parsed.code, KeyCode::Char('n' | 'p'))
+        {
             self.pending.clear();
-            self.cycle(key.key == "n", window, cx);
+            self.cycle(parsed.code == KeyCode::Char('n'), window, cx);
             return true;
         }
-        if mode == Mode::Normal
-            && !key.modifiers.control
-            && !key.modifiers.alt
-            && !key.modifiers.platform
-        {
-            if self.pending == "y" && k != "y" {
+
+        if mode == Mode::Normal && parsed.is_plain() {
+            if self.pending.first() == Some(Key::plain('y')) {
                 self.pending.clear();
+                if plain_ch == Some('y') {
+                    if let Some(chat) = self.panes[self.active].read(cx).chat() {
+                        chat.update(cx, |chat, cx| chat.yank_message(cx));
+                    }
+                    return true;
+                }
             }
             let scroll_edges =
                 !tree_focused && self.panes[self.active].read(cx).has_scroll_edges(cx);
-            let bottom = k == "G" || (k == "g" && key.modifiers.shift);
-            if self.pending == "g" {
+            if self.pending.first() == Some(Key::plain('g')) {
                 self.pending.clear();
-                if scroll_edges && k == "g" && !bottom {
+                if scroll_edges && plain_ch == Some('g') {
                     self.panes[self.active].update(cx, |pane, cx| pane.scroll_to_edge(false, cx));
                     return true;
                 }
             }
-            if scroll_edges && self.pending.is_empty() && (k == "g" || bottom) {
-                if bottom {
+            if scroll_edges && self.pending.is_empty() && matches!(plain_ch, Some('g' | 'G')) {
+                if plain_ch == Some('G') {
                     self.panes[self.active].update(cx, |pane, cx| pane.scroll_to_edge(true, cx));
                 } else {
-                    self.pending.push('g');
+                    self.pending.push(Key::plain('g'));
                 }
                 return true;
             }
             if !self.pending.is_empty() {
-                self.pending.push_str(k);
-                let pending = std::mem::take(&mut self.pending);
-                match pending.as_str() {
-                    "ss" => self.split(Placement::Bottom, window, cx),
-                    "sv" => self.split(Placement::Right, window, cx),
-                    "sh" => self.move_focus(Placement::Left, window, cx),
-                    "sj" => self.move_focus(Placement::Bottom, window, cx),
-                    "sk" => self.move_focus(Placement::Top, window, cx),
-                    "sl" => self.move_focus(Placement::Right, window, cx),
-                    "yy" => {
-                        if let Some(chat) = self.panes[self.active].read(cx).chat() {
-                            chat.update(cx, |chat, cx| chat.yank_message(cx));
-                        }
+                self.pending.push(parsed);
+                match self.pending.match_table(WORKSPACE_CHORDS) {
+                    KeyMatch::Prefix => {}
+                    KeyMatch::Exact(cmd) => {
+                        self.pending.clear();
+                        self.execute_workspace_cmd(cmd, window, cx);
                     }
-                    "\\f" | "\\w" | "\\t" | "\\g" => self.pending = pending,
-                    "\\ff" => cx.set_global(Mode::FileFinder),
-                    "\\fe" => self.toggle_tree(window, cx),
-                    "\\ww" => cx.emit(TabAction::Workspaces),
-                    "\\tt" => cx.emit(TabAction::Tabs),
-                    "\\wd" => cx.emit(TabAction::CloseWorkspace),
-                    "\\td" => cx.emit(TabAction::CloseTab),
-                    "\\gd" => cx.emit(TabAction::OpenDiff(DiffRequest::Local(LocalFilter::All))),
-                    "\\gp" => cx.emit(TabAction::OpenDiff(DiffRequest::PullRequest)),
-                    "\\gi" => cx.emit(TabAction::OpenDiff(DiffRequest::Local(LocalFilter::Staged))),
-                    "\\gw" => cx.emit(TabAction::OpenDiff(DiffRequest::Local(
-                        LocalFilter::Unstaged,
-                    ))),
-                    "\\gs" | "\\gu" => {
-                        let action = if pending == "\\gs" {
-                            IndexAction::Stage
-                        } else {
-                            IndexAction::Unstage
-                        };
-                        if let Err(error) = self.update_diff_index(action, cx) {
-                            window.push_notification(Notification::error(format!("{error:#}")), cx);
-                        }
-                    }
-                    _ => {}
+                    KeyMatch::NoMatch => self.pending.clear(),
                 }
                 return true;
             }
-            if matches!(k, "s" | "\\")
+            if matches!(plain_ch, Some('s' | '\\'))
                 && (tree_focused || file.as_ref().is_none_or(|file| !file.read(cx).pending()))
             {
-                self.pending.push_str(k);
+                self.pending.push(parsed);
                 return true;
             }
-            if k == ":" && file.as_ref().is_none_or(|file| !file.read(cx).pending()) {
+            if plain_ch == Some(':') && file.as_ref().is_none_or(|file| !file.read(cx).pending()) {
                 cx.set_global(Mode::CommandPalette);
                 return true;
             }
-            if matches!(k, "j" | "k" | "y")
+            if matches!(plain_ch, Some('j' | 'k' | 'y'))
                 && let Some(chat) = self.panes[self.active].read(cx).chat()
             {
-                if k == "y" {
-                    self.pending.push('y');
+                if plain_ch == Some('y') {
+                    self.pending.push(Key::plain('y'));
                 } else {
-                    chat.update(cx, |chat, cx| chat.move_message(k == "j", cx));
+                    chat.update(cx, |chat, cx| chat.move_message(plain_ch == Some('j'), cx));
                 }
                 return true;
             }
+        }
+        // Open CommandPalette from idle Visual modes (`:'<,'>`).
+        if mode.is_visual()
+            && self.pending.is_empty()
+            && plain_ch == Some(':')
+            && file.as_ref().is_none_or(|file| !file.read(cx).pending())
+        {
+            cx.set_global(Mode::CommandPalette);
+            return true;
         }
         if let Some(file) = file {
             return file.update(cx, |file, cx| file.key(key, window, cx));
@@ -1068,17 +1160,15 @@ impl Tab {
         {
             return true;
         }
-        if key.key == "escape" {
+        if parsed.is_vim_cancel() {
+            if crate::keymap::focused_input_is_composing(window, cx) {
+                return false;
+            }
             self.pending.clear();
             cx.set_global(Mode::Normal);
             return true;
         }
-        if mode == Mode::Normal
-            && k == "i"
-            && !key.modifiers.control
-            && !key.modifiers.alt
-            && !key.modifiers.platform
-        {
+        if mode == Mode::Normal && plain_ch == Some('i') {
             if self.panes[self.active].read(cx).session(cx).is_some() || terminal.is_some() {
                 cx.set_global(Mode::Insert);
             }

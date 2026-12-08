@@ -236,40 +236,57 @@ impl DiffView {
     }
 
     pub(crate) fn key(&mut self, key: &Keystroke, window: &Window, cx: &mut Context<Self>) -> bool {
+        use crate::keymap::{ScrollNav, ScrollOpts};
+
         if *cx.global::<Mode>() != Mode::Normal
             || key.modifiers.alt
             || key.modifiers.platform
         {
             return false;
         }
-        if key.modifiers.control {
-            if key.modifiers.shift { return false; }
-            let fraction = match key.key.as_str() {
-                "u" => 0.5,
-                "d" => -0.5,
-                "b" => 0.9,
-                "f" => -0.9,
-                _ => return false,
+        let body_focused = self.body_focus.contains_focused(window, cx);
+        if let Some(nav) = ScrollNav::from_keystroke(
+            key,
+            ScrollOpts {
+                jk: body_focused,
+                arrows: body_focused,
+                ctrl_udbf: true,
+                pages: true,
+                home_end: false,
+                shift_g: false,
+            },
+        ) {
+            let height = self
+                .body_scroll
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .size
+                .height
+                .max(px(LINE_HEIGHT));
+            let delta = match nav {
+                ScrollNav::LineUp => px(LINE_HEIGHT),
+                ScrollNav::LineDown => -px(LINE_HEIGHT),
+                ScrollNav::HalfUp => height * 0.5,
+                ScrollNav::HalfDown => -(height * 0.5),
+                ScrollNav::PageUp => height * 0.9,
+                ScrollNav::PageDown => -(height * 0.9),
+                ScrollNav::Top | ScrollNav::Bottom => return false,
             };
-            let height = self.body_scroll.0.borrow().base_handle.bounds().size.height;
-            self.scroll_vertical(height.max(px(LINE_HEIGHT)) * fraction, cx);
+            self.scroll_vertical(delta, cx);
             return true;
         }
-        let body_focused = self.body_focus.contains_focused(window, cx);
+        if key.modifiers.control || key.modifiers.shift {
+            return false;
+        }
         match text_key(key) {
-            "j" | "down" if body_focused => self.scroll_vertical(-px(LINE_HEIGHT), cx),
-            "k" | "up" if body_focused => self.scroll_vertical(px(LINE_HEIGHT), cx),
-            "j" | "down" => self.tree_action(TreeAction::Down, cx),
-            "k" | "up" => self.tree_action(TreeAction::Up, cx),
+            "j" | "down" if !body_focused => self.tree_action(TreeAction::Down, cx),
+            "k" | "up" if !body_focused => self.tree_action(TreeAction::Up, cx),
             "enter" if !body_focused => self.tree_action(TreeAction::Open, cx),
             "h" | "left" if !body_focused => self.tree_action(TreeAction::Collapse, cx),
             "l" | "right" if !body_focused => self.tree_action(TreeAction::Expand, cx),
             "r" => self.session.update(cx, |session, cx| session.refresh(cx)),
-            "pageup" | "pagedown" => {
-                let height = self.body_scroll.0.borrow().base_handle.bounds().size.height;
-                let page = height.max(px(LINE_HEIGHT)) * 0.9;
-                self.scroll_vertical(if key.key == "pageup" { page } else { -page }, cx);
-            }
             _ => return false,
         }
         true

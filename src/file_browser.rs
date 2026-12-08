@@ -58,6 +58,7 @@ pub(crate) fn open_finder(
             .bg(cx.theme().popover)
             .text_color(cx.theme().popover_foreground)
             .close_button(false)
+            .keyboard(false)
             .entrance(DialogEntrance::None)
             .on_ok(|_, _, _| false)
             .on_close(|_, _, cx| cx.set_global(Mode::Normal))
@@ -161,16 +162,22 @@ impl Render for FileFinder {
             .flex_col()
             .gap_1()
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                this.move_selection(true, cx);
-                cx.stop_propagation();
+                if !this.input.read(cx).is_composing() {
+                    this.move_selection(true, cx);
+                    cx.stop_propagation();
+                }
             }))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                this.move_selection(false, cx);
-                cx.stop_propagation();
+                if !this.input.read(cx).is_composing() {
+                    this.move_selection(false, cx);
+                    cx.stop_propagation();
+                }
             }))
             .capture_action(cx.listener(|this, _: &Enter, window, cx| {
-                this.accept(this.selected, window, cx);
-                cx.stop_propagation();
+                if !this.input.read(cx).is_composing() {
+                    this.accept(this.selected, window, cx);
+                    cx.stop_propagation();
+                }
             }))
             .child(Input::new(&self.input).aria_label("File query"))
             .child({

@@ -202,6 +202,9 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.search.read(cx).is_composing() {
+            return false;
+        }
         match key.key.as_str() {
             "enter" => {
                 self.end_search(true, window, cx);

@@ -14,6 +14,7 @@ mod file_watch;
 mod fs_watch;
 mod input_shortcuts;
 mod instance;
+mod keymap;
 mod launch;
 mod lsp;
 mod markdown;

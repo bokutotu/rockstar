@@ -148,8 +148,10 @@ impl Render for CreationDialog {
             .flex_col()
             .gap_3()
             .capture_action(cx.listener(|this, _: &Enter, window, cx| {
-                this.submit(window, cx);
-                cx.stop_propagation();
+                if !this.input.read(cx).is_composing() {
+                    this.submit(window, cx);
+                    cx.stop_propagation();
+                }
             }))
             .child(
                 div()

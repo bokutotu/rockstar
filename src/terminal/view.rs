@@ -101,22 +101,30 @@ impl TerminalView {
         }
         let normal = *cx.global::<Mode>() == Mode::Normal;
         // In Insert these keys belong to the shell/TUI (especially Ctrl+D).
-        if normal && key.modifiers.control
-            && !key.modifiers.shift && !key.modifiers.alt && !key.modifiers.platform
+        if normal
+            && let Some(nav) = crate::keymap::ScrollNav::from_keystroke(
+                key,
+                crate::keymap::ScrollOpts {
+                    jk: false,
+                    arrows: false,
+                    ctrl_udbf: true,
+                    pages: false,
+                    home_end: false,
+                    shift_g: false,
+                },
+            )
         {
-            let fraction = match key.key.as_str() {
-                "u" => Some(0.5_f32),
-                "d" => Some(-0.5_f32),
-                "b" => Some(1.0_f32),
-                "f" => Some(-1.0_f32),
-                _ => None,
+            let fraction = match nav {
+                crate::keymap::ScrollNav::HalfUp => 0.5_f32,
+                crate::keymap::ScrollNav::HalfDown => -0.5_f32,
+                crate::keymap::ScrollNav::PageUp => 1.0_f32,
+                crate::keymap::ScrollNav::PageDown => -1.0_f32,
+                _ => return false,
             };
-            if let Some(fraction) = fraction {
-                let rows = self.session.read(cx).process.screen.lock().unwrap().size.rows;
-                let lines = ((rows as f32 * fraction.abs()).ceil() as i32).max(1);
-                self.scroll_by(if fraction > 0. { lines } else { -lines }, cx);
-                return true;
-            }
+            let rows = self.session.read(cx).process.screen.lock().unwrap().size.rows;
+            let lines = ((rows as f32 * fraction.abs()).ceil() as i32).max(1);
+            self.scroll_by(if fraction > 0. { lines } else { -lines }, cx);
+            return true;
         }
         if !key.modifiers.alt && !key.modifiers.platform
             && ((key.modifiers.control && key.key.eq_ignore_ascii_case("c")

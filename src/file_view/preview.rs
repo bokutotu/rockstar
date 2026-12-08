@@ -72,12 +72,16 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if key.modifiers.alt || key.modifiers.platform {
+        use crate::keymap::{Key, ScrollNav, ScrollOpts};
+
+        let parsed = Key::from_keystroke(key);
+        if parsed.alt || parsed.platform {
             return false;
         }
-        if !key.modifiers.control && matches!(key.key.as_str(), "escape" | "i") {
+        if parsed.is_vim_cancel() || parsed.plain_char() == Some('i') {
+            let enter_insert = parsed.plain_char() == Some('i');
             let _ = self.toggle_markdown(window, cx);
-            if key.key == "i" {
+            if enter_insert {
                 self.begin_insert("i", 1, window, cx);
             }
             return true;
@@ -85,20 +89,36 @@ impl FileView {
         let Some(preview) = self.preview.as_ref() else {
             return false;
         };
+        let Some(nav) = ScrollNav::from_keystroke(
+            key,
+            ScrollOpts {
+                jk: true,
+                arrows: true,
+                ctrl_udbf: true,
+                pages: true,
+                home_end: true,
+                shift_g: true,
+            },
+        ) else {
+            return false;
+        };
         let height = preview.scroll.bounds().size.height.max(px(24.));
         let mut offset = preview.scroll.offset();
-        match (key.modifiers.control, text_key(key)) {
-            (false, "j" | "down") => offset.y -= px(24.),
-            (false, "k" | "up") => offset.y += px(24.),
-            (false, "pageup") | (true, "b") => offset.y += height * 0.9,
-            (false, "pagedown") | (true, "f") => offset.y -= height * 0.9,
-            (true, "u") => offset.y += height * 0.5,
-            (true, "d") => offset.y -= height * 0.5,
-            (false, "home" | "end" | "G") => {
-                self.scroll_preview_to_edge(key.key != "home", cx);
+        match nav {
+            ScrollNav::LineDown => offset.y -= px(24.),
+            ScrollNav::LineUp => offset.y += px(24.),
+            ScrollNav::PageUp => offset.y += height * 0.9,
+            ScrollNav::PageDown => offset.y -= height * 0.9,
+            ScrollNav::HalfUp => offset.y += height * 0.5,
+            ScrollNav::HalfDown => offset.y -= height * 0.5,
+            ScrollNav::Top => {
+                self.scroll_preview_to_edge(false, cx);
                 return true;
             }
-            _ => return false,
+            ScrollNav::Bottom => {
+                self.scroll_preview_to_edge(true, cx);
+                return true;
+            }
         }
         offset.y = offset.y.clamp(-preview.scroll.max_offset().y, px(0.));
         preview.scroll.set_offset(offset);

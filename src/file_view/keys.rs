@@ -49,10 +49,12 @@ impl FileView {
         {
             return true;
         }
-        let escape =
-            key.key == "escape" || (key.modifiers.control && matches!(key.key.as_str(), "[" | "c"));
+        let escape = crate::keymap::Key::from_keystroke(key).is_cancel_alias();
         if escape {
             if self.search_open {
+                if self.search.read(cx).is_composing() {
+                    return false;
+                }
                 self.end_search(false, window, cx);
             } else if self.vim.mode.is_insert() {
                 self.record_insert_key(key);
