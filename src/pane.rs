@@ -138,9 +138,14 @@ impl Pane {
                     cx.emit(event.clone())
                 })
                 .detach();
-                cx.observe(&buffer, |_, _, cx| {
-                    cx.emit(PanelEvent::LayoutChanged);
-                    cx.notify();
+                let mut dirty = buffer.read(cx).dirty();
+                cx.observe(&buffer, move |_, buffer, cx| {
+                    let next = buffer.read(cx).dirty();
+                    if next != dirty {
+                        dirty = next;
+                        cx.emit(PanelEvent::LayoutChanged);
+                        cx.notify();
+                    }
                 })
                 .detach();
                 view

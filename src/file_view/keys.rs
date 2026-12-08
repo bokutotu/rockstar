@@ -65,7 +65,7 @@ impl FileView {
             } else {
                 self.insert = None;
                 if self.vim.mode == Mode::Normal {
-                    self.surface.search_ranges.clear();
+                    self.clear_search_highlights();
                 }
                 self.set_mode(Mode::Normal, cx);
                 self.select(cx);

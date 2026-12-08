@@ -1,5 +1,14 @@
 use super::*;
-use gpui_kit::{Pixels, Point};
+use gpui_kit::{EntityId, Pixels, Point};
+
+pub(super) struct SearchCache {
+    buffer: EntityId,
+    version: i32,
+    pattern: String,
+    ranges: Vec<Range<usize>>,
+    sorted_disjoint: bool,
+    highlighted: bool,
+}
 
 pub(super) struct SearchSession {
     pub origin: VimViewState,
@@ -34,6 +43,12 @@ impl FileView {
         self.search.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
+    pub(super) fn clear_search_highlights(&mut self) {
+        self.surface.search_ranges.clear();
+        if let Some(cache) = &mut self.search_cache {
+            cache.highlighted = false;
+        }
+    }
     pub(super) fn highlight_search(&mut self, ranges: &[Range<usize>], cx: &mut Context<Self>) {
         self.surface.search_ranges = ranges
             .iter()
@@ -58,27 +73,29 @@ impl FileView {
         if input.is_empty() {
             self.vim = origin;
             self.select(cx);
-            self.surface.search_ranges.clear();
+            self.clear_search_highlights();
             return;
         }
         let result = SearchSpec::parse(&input, forward, self.shared.read(cx).search.as_ref())
             .and_then(|spec| {
-                let ranges = SearchMatcher::compile(&spec.pattern)?
-                    .navigation_ranges(&self.buffer.read(cx).text)?;
-                let destination = choose_match(
-                    &self.buffer.read(cx).text,
-                    &ranges,
+                self.ensure_search_cache(&spec.pattern, cx)?;
+                let cache = self.search_cache.as_ref().unwrap();
+                let buf = self.buffer.read(cx);
+                let destination = choose_match_ordered(
+                    &buf.text,
+                    &cache.ranges,
                     origin.cursor,
                     forward,
                     count,
                     false,
+                    cache.sorted_disjoint,
                 )
-                .map(|range| spec.destination(&self.buffer.read(cx).text, range));
-                Ok((ranges, destination))
+                .map(|range| spec.destination(&buf.text, range));
+                Ok(destination)
             });
         match result {
-            Ok((ranges, destination)) => {
-                self.highlight_search(&ranges, cx);
+            Ok(destination) => {
+                self.highlight_cached_search(cx);
                 self.vim = origin;
                 if let Some(to) = destination {
                     self.vim.cursor = to;
@@ -93,6 +110,38 @@ impl FileView {
         }
         cx.notify();
     }
+    fn ensure_search_cache(&mut self, pattern: &str, cx: &Context<Self>) -> anyhow::Result<()> {
+        let buffer_id = self.buffer.entity_id();
+        let version = self.buffer.read(cx).version;
+        let hit = self.search_cache.as_ref().is_some_and(|c| {
+            c.buffer == buffer_id && c.version == version && c.pattern == pattern
+        });
+        if !hit {
+            let text = &self.buffer.read(cx).text;
+            let ranges = SearchMatcher::compile(pattern)?.navigation_ranges(text)?;
+            let sorted_disjoint = is_sorted_disjoint(text, &ranges);
+            self.search_cache = Some(SearchCache {
+                buffer: buffer_id,
+                version,
+                pattern: pattern.to_owned(),
+                ranges,
+                sorted_disjoint,
+                highlighted: false,
+            });
+        }
+        Ok(())
+    }
+    fn highlight_cached_search(&mut self, cx: &mut Context<Self>) {
+        let Some(cache) = &mut self.search_cache else {
+            return;
+        };
+        if cache.highlighted {
+            return;
+        }
+        cache.highlighted = true;
+        let ranges = cache.ranges.clone();
+        self.highlight_search(&ranges, cx);
+    }
     pub(crate) fn end_search(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.search_session.take() else {
             return;
@@ -104,7 +153,7 @@ impl FileView {
         self.focus.focus(window, cx);
         self.sync_selections(cx);
         if !accept {
-            self.surface.search_ranges.clear();
+            self.clear_search_highlights();
             cx.notify();
             return;
         }
@@ -186,37 +235,41 @@ impl FileView {
         command: &ParsedCommand,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<ResolvedTarget> {
-        let text = self.buffer.read(cx).text.clone();
         let at = self.vim.cursor;
         let (spec, reverse, select) = match target {
             Target::WordSearch { forward, whole } => {
-                let mut a = at;
-                while a < end(&text, at)
-                    && text[a..].chars().next().is_some_and(char::is_whitespace)
-                {
-                    a = next(&text, a);
-                }
-                anyhow::ensure!(a < text.len(), "No word under cursor");
-                let keyword = |c: char| c.is_alphanumeric() || c == '_';
-                let word = keyword(text[a..].chars().next().unwrap());
-                let same = |c: char| !c.is_whitespace() && keyword(c) == word;
-                let mut b = a;
-                while a > start(&text, at) && same(text[prev(&text, a)..].chars().next().unwrap()) {
-                    a = prev(&text, a);
-                }
-                while b < end(&text, at) && same(text[b..].chars().next().unwrap()) {
-                    b = next(&text, b);
-                }
-                let literal = text[a..b].replace('\\', "\\\\");
-                let pattern = if *whole && word {
-                    format!("\\<\\V{literal}\\m\\>")
-                } else {
-                    format!("\\V{literal}")
-                };
-                let spec = SearchSpec {
-                    pattern,
-                    forward: *forward,
-                    offset: SearchOffset::None,
+                let spec = {
+                    let text = &self.buffer.read(cx).text;
+                    let mut a = at;
+                    while a < end(text, at)
+                        && text[a..].chars().next().is_some_and(char::is_whitespace)
+                    {
+                        a = next(text, a);
+                    }
+                    anyhow::ensure!(a < text.len(), "No word under cursor");
+                    let keyword = |c: char| c.is_alphanumeric() || c == '_';
+                    let word = keyword(text[a..].chars().next().unwrap());
+                    let same = |c: char| !c.is_whitespace() && keyword(c) == word;
+                    let mut b = a;
+                    while a > start(text, at)
+                        && same(text[prev(text, a)..].chars().next().unwrap())
+                    {
+                        a = prev(text, a);
+                    }
+                    while b < end(text, at) && same(text[b..].chars().next().unwrap()) {
+                        b = next(text, b);
+                    }
+                    let literal = text[a..b].replace('\\', "\\\\");
+                    let pattern = if *whole && word {
+                        format!("\\<\\V{literal}\\m\\>")
+                    } else {
+                        format!("\\V{literal}")
+                    };
+                    SearchSpec {
+                        pattern,
+                        forward: *forward,
+                        offset: SearchOffset::None,
+                    }
                 };
                 self.shared
                     .update(cx, |shared, _| shared.search = Some(spec.clone()));
@@ -235,29 +288,35 @@ impl FileView {
             ),
             _ => anyhow::bail!("Not a search target"),
         };
-        let ranges = SearchMatcher::compile(&spec.pattern)?.navigation_ranges(&text)?;
-        let range = choose_match(
-            &text,
-            &ranges,
-            at,
-            spec.forward != reverse,
-            command.count,
-            select,
-        )
-        .ok_or_else(|| anyhow::anyhow!("Pattern not found: {}", spec.pattern))?
-        .clone();
-        self.highlight_search(&ranges, cx);
+        self.ensure_search_cache(&spec.pattern, cx)?;
+        let range = {
+            let cache = self.search_cache.as_ref().unwrap();
+            let text = &self.buffer.read(cx).text;
+            choose_match_ordered(
+                text,
+                &cache.ranges,
+                at,
+                spec.forward != reverse,
+                command.count,
+                select,
+                cache.sorted_disjoint,
+            )
+            .ok_or_else(|| anyhow::anyhow!("Pattern not found: {}", spec.pattern))?
+            .clone()
+        };
+        self.highlight_cached_search(cx);
         if select {
             return Ok(ResolvedTarget::character(range));
         }
-        let to = spec.destination(&text, &range);
+        let text = &self.buffer.read(cx).text;
+        let to = spec.destination(text, &range);
         let operator = if let Action::Operate(op, _) = command.action {
             Some(op)
         } else {
             None
         };
         Ok(motion_target(
-            &text,
+            text,
             at,
             to,
             matches!(spec.offset, SearchOffset::Line(_)),

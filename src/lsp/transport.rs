@@ -11,13 +11,15 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, LazyLock, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BODY: usize = 64 * 1024 * 1024;
+static NULL_VALUE: LazyLock<Arc<Value>> = LazyLock::new(|| Arc::new(Value::Null));
 type Reply = Sender<std::result::Result<Value, String>>;
 
 #[derive(Clone, Debug)]
@@ -44,7 +46,7 @@ pub(crate) struct SessionKey {
 pub(crate) enum ServerState {
     Starting,
     Ready {
-        capabilities: Value,
+        capabilities: Arc<Value>,
         encoding: Encoding,
     },
     Failed(String),
@@ -64,6 +66,7 @@ enum Mail {
     Send(String, Value, Option<Reply>),
     Respond(Value, Value),
     Incoming(Value),
+    CheckCancelled,
     End(String),
     Stop,
 }
@@ -80,12 +83,24 @@ impl Drop for ServerSession {
         let _ = self.mail.send(Mail::Stop);
     }
 }
-pub(crate) struct Response(Receiver<std::result::Result<Value, String>>);
+pub(crate) struct Response {
+    rx: Receiver<std::result::Result<Value, String>>,
+    mail: mpsc::Sender<Mail>,
+    done: bool,
+}
+impl Drop for Response {
+    fn drop(&mut self) {
+        if !self.done {
+            self.rx.close();
+            let _ = self.mail.send(Mail::CheckCancelled);
+        }
+    }
+}
 impl Response {
-    pub(crate) async fn recv(self) -> Result<Value> {
-        self.0
-            .recv()
-            .await
+    pub(crate) async fn recv(mut self) -> Result<Value> {
+        let result = self.rx.recv().await;
+        self.done = true;
+        result
             .map_err(|_| anyhow!("Language server disconnected"))?
             .map_err(anyhow::Error::msg)
     }
@@ -135,21 +150,24 @@ impl ServerSession {
         self.state.lock().unwrap().clone()
     }
     pub(crate) fn encoding(&self) -> Encoding {
-        match self.state() {
-            ServerState::Ready { encoding, .. } => encoding,
+        match &*self.state.lock().unwrap() {
+            ServerState::Ready { encoding, .. } => *encoding,
             _ => Encoding::Utf16,
         }
     }
-    pub(crate) fn capabilities(&self) -> Value {
-        match self.state() {
-            ServerState::Ready { capabilities, .. } => capabilities,
-            _ => Value::Null,
+    pub(crate) fn capabilities(&self) -> Arc<Value> {
+        match &*self.state.lock().unwrap() {
+            ServerState::Ready { capabilities, .. } => Arc::clone(capabilities),
+            _ => Arc::clone(&NULL_VALUE),
         }
     }
     pub(crate) fn supports(&self, name: &str) -> bool {
-        let caps = self.capabilities();
-        caps.get(name)
-            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+        match &*self.state.lock().unwrap() {
+            ServerState::Ready { capabilities, .. } => capabilities
+                .get(name)
+                .is_some_and(|v| !v.is_null() && v != &Value::Bool(false)),
+            _ => false,
+        }
     }
     pub(crate) fn notify(&self, method: &str, params: Value) -> Result<()> {
         self.mail
@@ -158,14 +176,22 @@ impl ServerSession {
     }
     pub(crate) fn request(&self, method: &str, params: Value) -> Response {
         let (tx, rx) = async_channel::bounded(1);
-        if let ServerState::Failed(error) = self.state() {
+        let failed = match &*self.state.lock().unwrap() {
+            ServerState::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        if let Some(error) = failed {
             let _ = tx.try_send(Err(error));
         } else if let Err(mpsc::SendError(Mail::Send(_, _, Some(reply)))) =
             self.mail.send(Mail::Send(method.into(), params, Some(tx)))
         {
             let _ = reply.try_send(Err("Language server disconnected".into()));
         }
-        Response(rx)
+        Response {
+            rx,
+            mail: self.mail.clone(),
+            done: false,
+        }
     }
     pub(crate) fn respond(&self, id: Value, result: Value) {
         let _ = self.mail.send(Mail::Respond(id, result));
@@ -261,9 +287,9 @@ impl Drop for Process {
         let _ = self.child.wait();
     }
 }
-pub(crate) fn queue_message(writer: &mpsc::SyncSender<Value>, value: &Value) -> Result<()> {
+pub(crate) fn queue_message(writer: &mpsc::SyncSender<Value>, value: Value) -> Result<()> {
     writer
-        .try_send(value.clone())
+        .try_send(value)
         .map_err(|error| anyhow!("Language server write queue: {error}"))
 }
 #[allow(clippy::too_many_arguments)]
@@ -360,39 +386,55 @@ fn run(
     });
     queue_message(
         &writer,
-        &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":initialization(root, adapter.as_mut())?}),
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":initialization(root, adapter.as_mut())?}),
     )?;
-    let started = Instant::now();
+    let init_deadline = Instant::now() + INIT_TIMEOUT;
     let mut ready = false;
     let mut queue = VecDeque::new();
     let mut pending: HashMap<u64, Pending> = HashMap::new();
     let mut next = 1u64;
     let result = (|| -> Result<()> {
         loop {
-            if !ready && started.elapsed() > Duration::from_secs(60) {
+            let now = Instant::now();
+            if !ready && now >= init_deadline {
                 bail!("initialize timed out");
             }
-            let expired: Vec<_> = pending
-                .iter()
-                .filter(|(_, p)| p.reply.is_closed() || Instant::now() >= p.deadline)
-                .map(|(&id, _)| id)
-                .collect();
-            for id in expired {
-                if let Some(p) = pending.remove(&id) {
-                    let _ = p.reply.try_send(Err("LSP request timed out".into()));
+            if !pending.is_empty() {
+                let expired: Vec<_> = pending
+                    .iter()
+                    .filter(|(_, p)| p.reply.is_closed() || now >= p.deadline)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in expired {
+                    if let Some(p) = pending.remove(&id) {
+                        let _ = p.reply.try_send(Err("LSP request timed out".into()));
+                    }
+                    queue_message(
+                        &writer,
+                        json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":id}}),
+                    )?;
                 }
-                queue_message(
-                    &writer,
-                    &json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":id}}),
-                )?;
             }
             let message = if ready && !queue.is_empty() {
                 queue.pop_front().unwrap()
             } else {
-                match rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(m) => m,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(_) => Mail::Stop,
+                let next_deadline = (!ready)
+                    .then_some(init_deadline)
+                    .into_iter()
+                    .chain(pending.values().map(|p| p.deadline))
+                    .min();
+                match next_deadline {
+                    Some(deadline) => {
+                        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                            Ok(m) => m,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => Mail::Stop,
+                        }
+                    }
+                    None => match rx.recv() {
+                        Ok(m) => m,
+                        Err(_) => Mail::Stop,
+                    },
                 }
             };
             match message {
@@ -417,12 +459,13 @@ fn run(
                             },
                         );
                     }
-                    queue_message(&writer, &value)?;
-                    adapter.on_client_message(&method, &value["params"], &writer);
+                    queue_message(&writer, value)?;
+                    adapter.on_client_message(&method, &writer);
                 }
                 Mail::Respond(id, result) => {
-                    queue_message(&writer, &json!({"jsonrpc":"2.0","id":id,"result":result}))?
+                    queue_message(&writer, json!({"jsonrpc":"2.0","id":id,"result":result}))?
                 }
+                Mail::CheckCancelled => {}
                 Mail::Incoming(value) => {
                     if let Some(method) = value.get("method").and_then(Value::as_str) {
                         let params = value.get("params").cloned().unwrap_or(Value::Null);
@@ -472,7 +515,7 @@ fn run(
                             } else {
                                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("Unsupported client method: {method}")}})
                             };
-                            queue_message(&writer, &message)?;
+                            queue_message(&writer, message)?;
                         } else {
                             let _ = events.try_send(Event::Notification(
                                 key.clone(),
@@ -490,12 +533,12 @@ fn run(
                         }
                         let encoding = Encoding::from_initialize(result)?;
                         *state.lock().unwrap() = ServerState::Ready {
-                            capabilities: result["capabilities"].clone(),
+                            capabilities: Arc::new(result["capabilities"].clone()),
                             encoding,
                         };
                         queue_message(
                             &writer,
-                            &json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+                            json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
                         )?;
                         adapter.on_initialized(root, result, &writer)?;
                         ready = true;
@@ -516,7 +559,7 @@ fn run(
                     if ready {
                         let _ = queue_message(
                             &writer,
-                            &json!({"jsonrpc":"2.0","id":-1,"method":"shutdown","params":null}),
+                            json!({"jsonrpc":"2.0","id":-1,"method":"shutdown","params":null}),
                         );
                         let deadline = Instant::now() + Duration::from_millis(500);
                         while Instant::now() < deadline {
@@ -529,7 +572,7 @@ fn run(
                         }
                         let _ = queue_message(
                             &writer,
-                            &json!({"jsonrpc":"2.0","method":"exit","params":null}),
+                            json!({"jsonrpc":"2.0","method":"exit","params":null}),
                         );
                         let deadline = Instant::now() + Duration::from_millis(300);
                         while Instant::now() < deadline && process.child.try_wait()?.is_none() {

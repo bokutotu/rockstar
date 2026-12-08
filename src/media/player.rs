@@ -5,12 +5,49 @@ use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     ptr,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
+
+struct Wakeup {
+    ready: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl Wakeup {
+    fn new() -> Self {
+        Self {
+            ready: Mutex::new(false),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        let mut ready = self.ready.lock().unwrap();
+        if !*ready {
+            *ready = true;
+            self.condvar.notify_one();
+        }
+    }
+
+    fn wait(&self, stop: &AtomicBool) {
+        let mut ready = self.ready.lock().unwrap();
+        while !*ready && !stop.load(Ordering::Acquire) {
+            ready = self.condvar.wait(ready).unwrap();
+        }
+        *ready = false;
+    }
+}
+
+unsafe extern "C" fn on_mpv_wakeup(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        let wakeup = unsafe { &*ctx.cast::<Wakeup>() };
+        wakeup.signal();
+    }
+}
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::RenderImage;
@@ -37,6 +74,7 @@ pub(super) struct Player {
     pub updates: async_channel::Receiver<()>,
     latest: Arc<Mutex<Update>>,
     stop: Arc<AtomicBool>,
+    wakeup: Arc<Wakeup>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -45,6 +83,7 @@ impl Player {
         let (commands, receiver) = async_channel::bounded(64);
         let (changed, updates) = async_channel::bounded(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let wakeup = Arc::new(Wakeup::new());
         let latest = Arc::new(Mutex::new(Update {
             load: LoadState::Loading,
             playback: PlaybackState::default(),
@@ -52,10 +91,19 @@ impl Player {
         }));
         let shared = latest.clone();
         let stopping = stop.clone();
+        let worker_wakeup = wakeup.clone();
         let worker = thread::Builder::new()
             .name("media-player".into())
             .spawn(move || {
-                if let Err(error) = run(kind, source, receiver, &stopping, &shared, &changed) {
+                if let Err(error) = run(
+                    kind,
+                    source,
+                    receiver,
+                    &stopping,
+                    &worker_wakeup,
+                    &shared,
+                    &changed,
+                ) {
                     shared.lock().unwrap().load = LoadState::Failed(format!("{error:#}"));
                     let _ = changed.try_send(());
                 }
@@ -65,12 +113,13 @@ impl Player {
             updates,
             latest,
             stop,
+            wakeup,
             worker: Some(worker),
         })
     }
 
     pub fn send(&self, command: Command) -> Result<()> {
-        if matches!(command, Command::Pause(true)) {
+        let result = if matches!(command, Command::Pause(true)) {
             // Hiding the last view must pause even after a burst of seek/volume
             // events fills the queue. Discard the oldest command, never pause.
             self.commands
@@ -81,7 +130,11 @@ impl Player {
             self.commands
                 .try_send(command)
                 .context("Media player is unavailable")
+        };
+        if result.is_ok() {
+            self.wakeup.signal();
         }
+        result
     }
 
     pub fn take_update(&self) -> Update {
@@ -95,6 +148,7 @@ impl Player {
 
     pub fn shutdown(&mut self) -> Option<JoinHandle<()>> {
         self.stop.store(true, Ordering::Release);
+        self.wakeup.signal();
         self.worker.take()
     }
 }
@@ -104,6 +158,7 @@ impl Drop for Player {
         // Dropping a late startup result also cancels the worker. Joining is
         // performed outside the UI thread by the owner when possible.
         self.stop.store(true, Ordering::Release);
+        self.wakeup.signal();
     }
 }
 
@@ -140,6 +195,8 @@ struct Api {
     set: unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int, *mut c_void) -> c_int,
     observe: unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int,
     wait: unsafe extern "C" fn(*mut c_void, f64) -> *const Event,
+    wakeup_callback:
+        unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void),
     destroy: unsafe extern "C" fn(*mut c_void),
     error: unsafe extern "C" fn(c_int) -> *const c_char,
     render_create: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut Param) -> c_int,
@@ -166,6 +223,7 @@ impl Api {
                 set: *library.get(b"mpv_set_property_async\0")?,
                 observe: *library.get(b"mpv_observe_property\0")?,
                 wait: *library.get(b"mpv_wait_event\0")?,
+                wakeup_callback: *library.get(b"mpv_set_wakeup_callback\0")?,
                 destroy: *library.get(b"mpv_terminate_destroy\0")?,
                 error: *library.get(b"mpv_error_string\0")?,
                 render_create: *library.get(b"mpv_render_context_create\0")?,
@@ -191,6 +249,8 @@ struct Core {
     api: Api,
     handle: *mut c_void,
     renderer: *mut c_void,
+    wakeup_cb: *const Wakeup,
+    render_cb: *const Wakeup,
 }
 impl Drop for Core {
     fn drop(&mut self) {
@@ -199,11 +259,18 @@ impl Drop for Core {
                 (self.api.render_free)(self.renderer);
             }
             (self.api.destroy)(self.handle);
+            // Free callback contexts only after mpv has torn down all threads/callbacks.
+            if !self.render_cb.is_null() {
+                drop(Arc::from_raw(self.render_cb));
+            }
+            if !self.wakeup_cb.is_null() {
+                drop(Arc::from_raw(self.wakeup_cb));
+            }
         }
     }
 }
 impl Core {
-    fn new(video: bool) -> Result<Self> {
+    fn new(video: bool, wakeup: &Arc<Wakeup>) -> Result<Self> {
         let api = Api::load()?;
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
@@ -213,6 +280,8 @@ impl Core {
             api,
             handle,
             renderer: ptr::null_mut(),
+            wakeup_cb: ptr::null(),
+            render_cb: ptr::null(),
         };
         for (key, value) in [
             ("config", "no"),
@@ -246,6 +315,11 @@ impl Core {
                 .check(unsafe { (core.api.option)(handle, c"vid".as_ptr(), c"no".as_ptr()) })?;
         }
         core.api.check(unsafe { (core.api.initialize)(handle) })?;
+        let wakeup_ptr = Arc::into_raw(Arc::clone(wakeup));
+        core.wakeup_cb = wakeup_ptr;
+        unsafe {
+            (core.api.wakeup_callback)(handle, Some(on_mpv_wakeup), wakeup_ptr.cast_mut().cast());
+        }
         if video {
             let mut params = [
                 Param {
@@ -260,8 +334,15 @@ impl Core {
             core.api.check(unsafe {
                 (core.api.render_create)(&mut core.renderer, handle, params.as_mut_ptr())
             })?;
-            unsafe extern "C" fn redraw(_: *mut c_void) {}
-            unsafe { (core.api.render_callback)(core.renderer, Some(redraw), ptr::null_mut()) };
+            let render_ptr = Arc::into_raw(Arc::clone(wakeup));
+            core.render_cb = render_ptr;
+            unsafe {
+                (core.api.render_callback)(
+                    core.renderer,
+                    Some(on_mpv_wakeup),
+                    render_ptr.cast_mut().cast(),
+                );
+            }
         }
         for (id, name, format) in [
             (1, c"pause", 3),
@@ -389,6 +470,7 @@ fn run(
     source: MediaSource,
     commands: async_channel::Receiver<Command>,
     stop: &AtomicBool,
+    wakeup: &Arc<Wakeup>,
     latest: &Mutex<Update>,
     changed: &async_channel::Sender<()>,
 ) -> Result<()> {
@@ -396,7 +478,7 @@ fn run(
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let core = Core::new(kind == MediaKind::Video)?;
+    let core = Core::new(kind == MediaKind::Video, wakeup)?;
     // File paths are absolute and are separate arguments, never shell text or
     // mpv option strings. Only resolved file/http(s) sources reach this boundary.
     let path = match &source {
@@ -415,66 +497,79 @@ fn run(
     let mut load = LoadState::Loading;
     let (mut paused, mut ended, mut width, mut height) = (true, false, 0i64, 0i64);
     let mut scratch = Vec::new();
-    while !stop.load(Ordering::Acquire) {
+    let mut shutdown = false;
+    while !stop.load(Ordering::Acquire) && !shutdown {
         for command in std::iter::from_fn(|| commands.try_recv().ok()).take(64) {
             core.control(command)?;
         }
         let mut dirty = false;
-        // Event memory remains valid only until the next mpv_wait_event call.
-        let event = unsafe { &*(core.api.wait)(core.handle, 0.01) };
-        match event.id {
-            1 => break,
-            4 | 5 if event.error < 0 => core.api.check(event.error)?,
-            7 if !event.data.is_null() => {
-                let end = unsafe { &*event.data.cast::<EndFile>() };
-                if end.reason == 4 {
-                    core.api.check(end.error)?;
-                    bail!("Media decoding failed");
+        // Drain all pending mpv events with zero timeout (the only wait timeout
+        // safe on the render thread), then sleep on the wakeup condvar.
+        loop {
+            // Event memory remains valid only until the next mpv_wait_event call.
+            let event = unsafe { &*(core.api.wait)(core.handle, 0.0) };
+            match event.id {
+                0 => break,
+                1 => {
+                    shutdown = true;
+                    break;
                 }
-                if end.reason == 5 {
-                    bail!("Playlists and indirect media references are not supported");
-                }
-                if end.reason == 0 {
-                    ended = true;
-                    dirty = true;
-                }
-            }
-            8 => {
-                load = LoadState::Ready;
-                dirty = true;
-            }
-            22 if !event.data.is_null() => {
-                let property = unsafe { &*event.data.cast::<Property>() };
-                if !property.data.is_null() {
-                    match (event.userdata, property.format) {
-                        (1, 3) => paused = unsafe { *property.data.cast::<c_int>() } != 0,
-                        (2, 5) => {
-                            let seconds = unsafe { *property.data.cast::<f64>() };
-                            if let Ok(position) = Duration::try_from_secs_f64(seconds) {
-                                playback.position = position;
-                            }
-                        }
-                        (3, 5) => {
-                            playback.duration =
-                                Duration::try_from_secs_f64(unsafe { *property.data.cast::<f64>() })
-                                    .ok()
-                        }
-                        (4, 5) => {
-                            playback.volume = (unsafe { *property.data.cast::<f64>() } / 100.)
-                                .clamp(0., 1.) as f32
-                        }
-                        (5, 3) => {
-                            playback.seekable = unsafe { *property.data.cast::<c_int>() } != 0
-                        }
-                        (6, 3) => ended = unsafe { *property.data.cast::<c_int>() } != 0,
-                        (7, 4) => width = unsafe { *property.data.cast::<i64>() },
-                        (8, 4) => height = unsafe { *property.data.cast::<i64>() },
-                        _ => {}
+                4 | 5 if event.error < 0 => core.api.check(event.error)?,
+                7 if !event.data.is_null() => {
+                    let end = unsafe { &*event.data.cast::<EndFile>() };
+                    if end.reason == 4 {
+                        core.api.check(end.error)?;
+                        bail!("Media decoding failed");
                     }
+                    if end.reason == 5 {
+                        bail!("Playlists and indirect media references are not supported");
+                    }
+                    if end.reason == 0 {
+                        ended = true;
+                        dirty = true;
+                    }
+                }
+                8 => {
+                    load = LoadState::Ready;
                     dirty = true;
                 }
+                22 if !event.data.is_null() => {
+                    let property = unsafe { &*event.data.cast::<Property>() };
+                    if !property.data.is_null() {
+                        match (event.userdata, property.format) {
+                            (1, 3) => paused = unsafe { *property.data.cast::<c_int>() } != 0,
+                            (2, 5) => {
+                                let seconds = unsafe { *property.data.cast::<f64>() };
+                                if let Ok(position) = Duration::try_from_secs_f64(seconds) {
+                                    playback.position = position;
+                                }
+                            }
+                            (3, 5) => {
+                                playback.duration = Duration::try_from_secs_f64(unsafe {
+                                    *property.data.cast::<f64>()
+                                })
+                                .ok()
+                            }
+                            (4, 5) => {
+                                playback.volume = (unsafe { *property.data.cast::<f64>() } / 100.)
+                                    .clamp(0., 1.) as f32
+                            }
+                            (5, 3) => {
+                                playback.seekable = unsafe { *property.data.cast::<c_int>() } != 0
+                            }
+                            (6, 3) => ended = unsafe { *property.data.cast::<c_int>() } != 0,
+                            (7, 4) => width = unsafe { *property.data.cast::<i64>() },
+                            (8, 4) => height = unsafe { *property.data.cast::<i64>() },
+                            _ => {}
+                        }
+                        dirty = true;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        if shutdown {
+            break;
         }
         playback.mode = if ended {
             PlaybackMode::Ended
@@ -493,6 +588,9 @@ fn run(
             }
             drop(update);
             let _ = changed.try_send(());
+        }
+        if !shutdown && commands.is_empty() {
+            wakeup.wait(stop);
         }
     }
     Ok(())

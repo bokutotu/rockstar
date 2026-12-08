@@ -30,6 +30,7 @@ enum Command {
     Targets(WatchTargets),
     Recheck,
     Event(notify::Result<Event>),
+    Wake,
     Stop,
 }
 
@@ -93,13 +94,20 @@ fn run_worker(
         rescan_pending: false,
         error_pending: None,
     };
-    let mut retry_at = Instant::now() + RETRY_INTERVAL;
+    let mut retry_at: Option<Instant> = None;
     loop {
-        let first = match requests.recv_timeout(retry_at.saturating_duration_since(Instant::now()))
-        {
-            Ok(command) => Some(command),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let first = match retry_at {
+            Some(deadline) => {
+                match requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(command) => Some(command),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match requests.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
         };
         if worker.updates.is_closed() {
             break;
@@ -113,6 +121,7 @@ fn run_worker(
         {
             match command {
                 Command::Stop => return,
+                Command::Wake => {}
                 Command::Targets(targets) => {
                     if worker.targets != targets.directories {
                         worker.targets = targets.directories;
@@ -148,22 +157,23 @@ fn run_worker(
             reset = true;
             worker.rescan_pending = true;
         }
-        if Instant::now() >= retry_at {
-            // The healthy timer only checks queues; it never polls the filesystem.
+        if retry_at.is_some_and(|deadline| Instant::now() >= deadline) {
             if worker.degraded {
                 sync = true;
                 reset = true;
                 worker.rescan_pending = true;
             }
-            retry_at = Instant::now() + RETRY_INTERVAL;
+            retry_at = None;
         }
         if sync {
             worker.sync(reset);
-            if worker.degraded {
-                retry_at = Instant::now() + RETRY_INTERVAL;
-            }
         }
         worker.flush_updates();
+        if worker.degraded || worker.rescan_pending || worker.error_pending.is_some() {
+            retry_at.get_or_insert_with(|| Instant::now() + RETRY_INTERVAL);
+        } else {
+            retry_at = None;
+        }
     }
 }
 
@@ -249,7 +259,9 @@ impl Worker {
                     })
                     .is_err()
                 {
-                    overflow.store(true, Ordering::Relaxed);
+                    if !overflow.swap(true, Ordering::Relaxed) {
+                        let _ = commands.send(Command::Wake);
+                    }
                     return;
                 }
                 if commands.send(Command::Event(event)).is_err() {

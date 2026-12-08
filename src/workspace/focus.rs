@@ -220,14 +220,56 @@ impl Tab {
         self.focus_active(window, cx);
     }
 
+    fn target_bounds(&self, target: FocusTarget, cx: &App) -> Option<Bounds<Pixels>> {
+        if !self.visible {
+            return None;
+        }
+        let bounds = match target {
+            FocusTarget::FileTree => {
+                if !self.tree_visible {
+                    return None;
+                }
+                self.tree.as_ref()?.read(cx).bounds.get()
+            }
+            FocusTarget::Pane(id) | FocusTarget::DiffTree(id) | FocusTarget::DiffBody(id) => {
+                let dock = self.dock.read(cx);
+                let layout = dock.layout(DockPlacement::Center)?;
+                let panel = PanelId::from(id);
+                let node = layout
+                    .find_panel_node(panel)
+                    .and_then(|node| layout.find_node(node))?;
+                if dock
+                    .zoomed_group()
+                    .is_some_and(|zoomed| zoomed != node.id())
+                {
+                    return None;
+                }
+                let PaneRef::Tabs { panels, active_ix } = node.kind() else {
+                    return None;
+                };
+                if panels.get(active_ix) != Some(&panel) {
+                    return None;
+                }
+                let pane = self.panes.iter().find(|p| p.entity_id() == id)?.read(cx);
+                match target {
+                    FocusTarget::DiffTree(_) => pane.diff()?.read(cx).tree_bounds.get(),
+                    FocusTarget::DiffBody(_) => pane.diff()?.read(cx).body_bounds.get(),
+                    FocusTarget::Pane(_) => {
+                        if pane.diff().is_some() {
+                            return None;
+                        }
+                        pane.bounds.get()
+                    }
+                    FocusTarget::FileTree => unreachable!(),
+                }
+            }
+        };
+        (bounds.size.width > px(0.) && bounds.size.height > px(0.)).then_some(bounds)
+    }
+
     pub(super) fn focused_bounds(&self, window: &Window, cx: &App) -> Bounds<Pixels> {
         self.focused_target(window, cx)
-            .and_then(|target| {
-                self.focus_regions(cx)
-                    .into_iter()
-                    .find(|region| region.target == target)
-            })
-            .map(|region| region.bounds)
+            .and_then(|target| self.target_bounds(target, cx))
             // Keep the active pane outlined while an overlay temporarily owns focus.
             .unwrap_or_else(|| self.panes[self.active].read(cx).bounds.get())
     }

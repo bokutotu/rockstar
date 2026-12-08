@@ -47,42 +47,68 @@ pub(crate) struct DiffWatches {
     debounce: Option<Task<()>>,
     overflow: Arc<AtomicBool>,
     degraded: bool,
-    _retry: Task<()>,
+    retry: Option<Task<()>>,
 }
 
 impl DiffWatches {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (sender, receiver) = async_channel::bounded(256);
+        let (overflow_tx, overflow_rx) = async_channel::bounded::<()>(1);
         let (commands, requests) = mpsc::channel();
         let overflow = Arc::new(AtomicBool::new(false));
         let worker_overflow = overflow.clone();
-        std::thread::spawn(move || watch_worker(requests, sender, worker_overflow));
+        std::thread::spawn(move || watch_worker(requests, sender, worker_overflow, overflow_tx));
         cx.spawn_in(window, async move |this, cx| {
-            while let Ok(message) = receiver.recv().await {
+            loop {
+                enum Wake {
+                    Msg(Option<Message>),
+                    Overflow,
+                }
+                let wake = futures_lite::future::or(
+                    async { Wake::Msg(receiver.recv().await.ok()) },
+                    async {
+                        if overflow_rx.recv().await.is_ok() {
+                            Wake::Overflow
+                        } else {
+                            std::future::pending().await
+                        }
+                    },
+                )
+                .await;
+                let msg = match wake {
+                    Wake::Msg(Some(m)) => Some(m),
+                    Wake::Msg(None) => break,
+                    Wake::Overflow => None,
+                };
                 if this
                     .update_in(cx, |this, window, cx| {
-                        match message {
-                            Message::Event(Ok(event)) => this.handle_event(event, cx),
-                            Message::Event(Err(error)) => {
-                                this.report_error(error.to_string(), window, cx);
-                                this.restart(cx);
-                            }
-                            Message::Registered { status, changed } => {
-                                match status {
-                                    Ok(()) => this.degraded = false,
-                                    Err(error) => this.report_error(error, window, cx),
+                        if let Some(message) = msg {
+                            match message {
+                                Message::Event(Ok(event)) => this.handle_event(event, cx),
+                                Message::Event(Err(error)) => {
+                                    this.report_error(error.to_string(), window, cx);
+                                    this.restart(cx);
                                 }
-                                // A second discovery pass closes the traversal/registration
-                                // gap: a new directory may have appeared before its parent
-                                // was watched. Once registration is stable, later topology
-                                // changes are covered by OS events.
-                                if changed {
-                                    this.sync_directories(false);
-                                    this.invalidate_all(cx);
+                                Message::Registered { status, changed } => {
+                                    match status {
+                                        Ok(()) => {
+                                            this.degraded = false;
+                                            this.retry = None;
+                                        }
+                                        Err(error) => this.report_error(error, window, cx),
+                                    }
+                                    // A second discovery pass closes the traversal/registration
+                                    // gap: a new directory may have appeared before its parent
+                                    // was watched. Once registration is stable, later topology
+                                    // changes are covered by OS events.
+                                    if changed {
+                                        this.sync_directories(false);
+                                        this.invalidate_all(cx);
+                                    }
                                 }
                             }
                         }
-                        if this.overflow.swap(false, Ordering::Relaxed) {
+                        if this.overflow.swap(false, Ordering::AcqRel) {
                             this.restart(cx);
                         }
                     })
@@ -94,29 +120,11 @@ impl DiffWatches {
         })
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            if window.is_window_active() && !this.repositories.is_empty() {
                 this.rescan(cx);
             }
         })
         .detach();
-        let retry = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this
-                    .update(cx, |this, cx| {
-                        if this.overflow.swap(false, Ordering::Relaxed) {
-                            this.restart(cx);
-                        } else if this.degraded {
-                            // No disk polling while the OS watcher is healthy.
-                            this.rescan(cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
         Self {
             commands,
             repositories: HashMap::new(),
@@ -126,8 +134,26 @@ impl DiffWatches {
             debounce: None,
             overflow,
             degraded: false,
-            _retry: retry,
+            retry: None,
         }
+    }
+
+    fn schedule_retry(&mut self, cx: &mut Context<Self>) {
+        if self.retry.is_some() || !self.degraded || self.repositories.is_empty() {
+            return;
+        }
+        self.retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.retry = None;
+                if this.overflow.swap(false, Ordering::AcqRel) {
+                    this.restart(cx);
+                } else if this.degraded && !this.repositories.is_empty() {
+                    this.rescan(cx);
+                    this.schedule_retry(cx);
+                }
+            });
+        }));
     }
 
     pub(crate) fn attach(
@@ -183,12 +209,14 @@ impl DiffWatches {
     fn report_error(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.repositories.is_empty() {
             self.degraded = false;
+            self.retry = None;
             return;
         }
         if !self.degraded {
             window.push_notification(Notification::error(format!("Diff watcher: {error}")), cx);
         }
         self.degraded = true;
+        self.schedule_retry(cx);
     }
 
     fn handle_event(&mut self, event: Event, cx: &mut Context<Self>) {
@@ -265,6 +293,7 @@ impl DiffWatches {
         self.needs_sync = false;
         if self.repositories.is_empty() {
             self.degraded = false;
+            self.retry = None;
         }
         let _ = self.commands.send(WatchCommand {
             targets: self
@@ -436,6 +465,7 @@ fn watch_worker(
     requests: mpsc::Receiver<WatchCommand>,
     sender: async_channel::Sender<Message>,
     overflow: Arc<AtomicBool>,
+    overflow_tx: async_channel::Sender<()>,
 ) {
     let mut watcher: Option<RecommendedWatcher> = None;
     let mut registered = HashSet::<PathBuf>::new();
@@ -468,6 +498,7 @@ fn watch_worker(
             if watcher.is_none() {
                 let events = sender.clone();
                 let overflow = overflow.clone();
+                let overflow_tx = overflow_tx.clone();
                 match notify::recommended_watcher(move |event: notify::Result<Event>| {
                     if event
                         .as_ref()
@@ -476,7 +507,8 @@ fn watch_worker(
                         return;
                     }
                     if events.try_send(Message::Event(event)).is_err() {
-                        overflow.store(true, Ordering::Relaxed);
+                        overflow.store(true, Ordering::Release);
+                        let _ = overflow_tx.try_send(());
                     }
                 }) {
                     Ok(created) => {

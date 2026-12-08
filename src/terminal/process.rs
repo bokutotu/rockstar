@@ -6,6 +6,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty};
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
+    os::fd::RawFd,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -13,8 +14,103 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
 };
+
+struct WakePipe {
+    read: RawFd,
+    write: RawFd,
+}
+
+impl WakePipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [-1i32; 2];
+        #[cfg(target_os = "linux")]
+        {
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for fd in fds {
+                unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                    let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                    if fd_flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            read: fds[0],
+            write: fds[1],
+        })
+    }
+
+    fn wake(&self) {
+        let byte = 1u8;
+        unsafe {
+            let _ = libc::write(self.write, (&byte as *const u8).cast(), 1);
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read);
+            libc::close(self.write);
+        }
+    }
+}
+
+struct PidFd(RawFd);
+
+impl PidFd {
+    fn open(pid: u32) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+            if fd >= 0 {
+                let fd = fd as RawFd;
+                unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
+                }
+                return Some(Self(fd));
+            }
+        }
+        let _ = pid;
+        None
+    }
+}
+
+impl Drop for PidFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
 
 pub(super) enum Command {
     Write(Vec<u8>),
@@ -56,6 +152,7 @@ pub(crate) struct Process {
     pub(super) events: async_channel::Receiver<Event>,
     commands: mpsc::SyncSender<Command>,
     stop: Arc<AtomicBool>,
+    wake: Option<Arc<WakePipe>>,
     child: Arc<Mutex<Option<ChildControl>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -86,11 +183,13 @@ impl Process {
                 return Err(io::Error::last_os_error().into());
             }
         }
+        let wake = Arc::new(WakePipe::new().context("Cannot create terminal wake pipe")?);
         let child = pair
             .slave
             .spawn_command(command)
             .context("Cannot start terminal shell")?;
         drop(pair.slave);
+        let pidfd = child.process_id().and_then(PidFd::open);
         let child = Arc::new(Mutex::new(Some(ChildControl { child, fd })));
         let (events_tx, events) = async_channel::bounded(256);
         let proxy = EventProxy(events_tx.clone());
@@ -104,15 +203,19 @@ impl Process {
         let worker_screen = screen.clone();
         let worker_child = child.clone();
         let worker_stop = stop.clone();
+        let worker_wake = wake.clone();
         let worker = thread::Builder::new()
             .name("rockstar-terminal".into())
             .spawn(move || {
                 let result = run(
                     &*pair.master,
+                    fd,
                     reader,
                     writer,
                     &worker_child,
                     &worker_stop,
+                    &worker_wake,
+                    pidfd,
                     receiver,
                     &worker_screen,
                     &events_tx,
@@ -145,6 +248,7 @@ impl Process {
             events,
             commands,
             stop,
+            wake: Some(wake),
             child,
             worker: Some(worker),
         })
@@ -169,6 +273,7 @@ impl Process {
             events,
             commands,
             stop: Arc::new(AtomicBool::new(false)),
+            wake: None,
             child: Arc::new(Mutex::new(None)),
             worker: None,
         }
@@ -178,16 +283,16 @@ impl Process {
         self.commands
             .try_send(command)
             .map_err(|error| anyhow::anyhow!("Terminal input unavailable: {error}"))?;
-        if let Some(worker) = &self.worker {
-            worker.thread().unpark();
+        if let Some(wake) = &self.wake {
+            wake.wake();
         }
         Ok(())
     }
 
     pub fn shutdown(&mut self) -> Option<JoinHandle<()>> {
         self.stop.store(true, Ordering::Release);
-        if let Some(worker) = &self.worker {
-            worker.thread().unpark();
+        if let Some(wake) = &self.wake {
+            wake.wake();
         }
         // Also signal synchronously: even if the application exits before the
         // worker is scheduled again, the shell/foreground job cannot outlive it.
@@ -208,10 +313,13 @@ impl Drop for Process {
 #[allow(clippy::too_many_arguments)]
 fn run(
     master: &dyn MasterPty,
+    pty_fd: RawFd,
     mut reader: Box<dyn Read + Send>,
     mut writer: Box<dyn Write + Send>,
     child: &Mutex<Option<ChildControl>>,
     stop: &AtomicBool,
+    wake: &WakePipe,
+    pidfd: Option<PidFd>,
     commands: mpsc::Receiver<Command>,
     screen: &Mutex<Screen>,
     events: &async_channel::Sender<Event>,
@@ -219,10 +327,12 @@ fn run(
     let mut parser: ansi::Processor = ansi::Processor::new();
     let mut pending = VecDeque::<u8>::new();
     let mut buffer = [0; 16384];
+    let mut pty_eof = false;
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
+        wake.drain();
         // Bound queued bytes as well as channel length when a child ignores stdin.
         while pending.len() < 1024 * 1024 {
             match commands.try_recv() {
@@ -253,21 +363,29 @@ fn run(
         }
         // A noisy process must not starve input, shutdown, or the UI's screen lock.
         let mut changed = false;
-        for _ in 0..16 {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => {
-                    parser.advance(&mut screen.lock().unwrap().term, &buffer[..n]);
-                    changed = true;
+        let mut more_output = false;
+        if !pty_eof {
+            for i in 0..16 {
+                match reader.read(&mut buffer) {
+                    Ok(0) => {
+                        pty_eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        parser.advance(&mut screen.lock().unwrap().term, &buffer[..n]);
+                        changed = true;
+                        if i == 15 {
+                            more_output = true;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                        pty_eof = true;
+                        break;
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.raw_os_error() == Some(libc::EIO) =>
-                {
-                    break;
-                }
-                Err(error) => return Err(error.into()),
             }
         }
         if changed {
@@ -281,21 +399,49 @@ fn run(
         if let Some(status) = status {
             let status = status?;
             // Read the final buffered output after wait reports exit as well.
-            for _ in 0..16 {
-                let Ok(n) = reader.read(&mut buffer) else {
-                    break;
-                };
-                if n == 0 {
-                    break;
+            if !pty_eof {
+                for _ in 0..16 {
+                    let Ok(n) = reader.read(&mut buffer) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    parser.advance(&mut screen.lock().unwrap().term, &buffer[..n]);
                 }
-                parser.advance(&mut screen.lock().unwrap().term, &buffer[..n]);
             }
             screen.lock().unwrap().exit = Some(format!("Exited: {status}"));
             let _ = events.try_send(Event::Wakeup);
             break;
         }
-        // Input wakes this wait immediately; do not add a polling delay to every key.
-        thread::park_timeout(Duration::from_millis(8));
+        if more_output || stop.load(Ordering::Acquire) {
+            continue;
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: wake.read,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if pty_eof { -1 } else { pty_fd },
+                events: libc::POLLIN | if pending.is_empty() { 0 } else { libc::POLLOUT },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pidfd.as_ref().map_or(-1, |p| p.0),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let timeout = if pidfd.is_some() { -1 } else { 100 };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+        }
     }
     // Keep the master alive until ChildControl is removed: it stores its fd.
     let child = child.lock().unwrap().take();

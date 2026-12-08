@@ -39,13 +39,8 @@ pub(crate) trait ServerAdapter: Send {
         None
     }
 
-    fn on_client_message(
-        &mut self,
-        method: &str,
-        params: &Value,
-        writer: &mpsc::SyncSender<Value>,
-    ) {
-        let _ = (method, params, writer);
+    fn on_client_message(&mut self, method: &str, writer: &mpsc::SyncSender<Value>) {
+        let _ = (method, writer);
     }
 }
 
@@ -126,7 +121,7 @@ impl ServerAdapter for StandardAdapter {
         if matches!(self.kind, ServerKind::TypeScript | ServerKind::Rust) {
             super::transport::queue_message(
                 writer,
-                &json!({
+                json!({
                     "jsonrpc": "2.0",
                     "method": "workspace/didChangeConfiguration",
                     "params": { "settings": self.settings() }

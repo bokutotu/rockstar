@@ -145,6 +145,35 @@ impl BufferLocation {
         self.line = row(new, at);
         self.column = at - start(new, at);
     }
+    pub fn remap_with_change(
+        &mut self,
+        buffer: EntityId,
+        change: &crate::file_buffer::TextChange,
+    ) {
+        if self.buffer != buffer {
+            return;
+        }
+        let old_starts = &change.old_line_starts;
+        let line_idx = self.line.min(old_starts.len().saturating_sub(1));
+        let line_start = old_starts.get(line_idx).copied().unwrap_or(0);
+        let line_end = old_starts
+            .get(line_idx + 1)
+            .map(|&next| next.saturating_sub(1))
+            .unwrap_or(change.old_len);
+        let old_offset = (line_start + self.column).min(line_end);
+        let at = if old_offset < change.first {
+            old_offset
+        } else if old_offset >= change.old_end {
+            change.new_end.saturating_add(old_offset - change.old_end)
+        } else {
+            change.first
+        }
+        .min(change.new_len);
+        let new_starts = &change.new_line_starts;
+        let new_line = new_starts.partition_point(|&s| s <= at).saturating_sub(1);
+        self.line = new_line;
+        self.column = at - new_starts.get(new_line).copied().unwrap_or(0);
+    }
 }
 #[derive(Clone, Default)]
 pub(crate) struct JumpList {

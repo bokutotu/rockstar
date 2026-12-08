@@ -100,18 +100,61 @@ impl SearchSpec {
     }
 }
 
-pub(crate) fn choose_match<'a>(
+use std::sync::{LazyLock, OnceLock};
+
+static COMBINING_MARK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\p{M}").expect("valid combining mark regex"));
+
+pub(crate) fn is_sorted_disjoint(text: &str, ranges: &[Range<usize>]) -> bool {
+    ranges.windows(2).all(|w| {
+        let nc0 = normal_cursor(text, w[0].start);
+        let nc1 = normal_cursor(text, w[1].start);
+        nc0 < nc1 && w[0].end <= nc1 && w[0].start < nc1
+    })
+}
+
+pub(crate) fn choose_match_ordered<'a>(
     text: &str,
     ranges: &'a [Range<usize>],
     at: usize,
     forward: bool,
     count: usize,
     include: bool,
+    sorted_disjoint: bool,
 ) -> Option<&'a Range<usize>> {
     if ranges.is_empty() {
         return None;
     }
-    let first = if forward {
+    let first = if sorted_disjoint {
+        if forward {
+            let idx = ranges.partition_point(|r| normal_cursor(text, r.start) <= at);
+            if include
+                && idx > 0
+                && {
+                    let prev_r = &ranges[idx - 1];
+                    normal_cursor(text, prev_r.start) <= at
+                        && (at < prev_r.end || prev_r.start == at)
+                }
+            {
+                idx - 1
+            } else if idx < ranges.len() {
+                idx
+            } else {
+                0
+            }
+        } else {
+            let idx = if include {
+                ranges.partition_point(|r| normal_cursor(text, r.start) <= at)
+            } else {
+                ranges.partition_point(|r| normal_cursor(text, r.start) < at)
+            };
+            if idx > 0 {
+                idx - 1
+            } else {
+                ranges.len() - 1
+            }
+        }
+    } else if forward {
         ranges
             .iter()
             .position(|r| {
@@ -139,7 +182,9 @@ pub(crate) fn choose_match<'a>(
 }
 
 pub(crate) struct SearchMatcher {
-    regex: Regex,
+    fast_regex: Regex,
+    guarded_pattern: String,
+    guarded_regex: OnceLock<std::result::Result<Regex, String>>,
     starts: Vec<String>,
     ends: Vec<String>,
     end_anchor: bool,
@@ -167,19 +212,33 @@ impl SearchMatcher {
             !(p.insensitive && p.case_sensitive_collection),
             "Case overrides in POSIX collections are not supported"
         );
-        let regex = RegexBuilder::new(&format!(
-            "(?m{})(?:{})(?!\\p{{M}})",
-            if p.insensitive { "i" } else { "" },
-            p.out
-        ))
-        .backtrack_limit(1_000_000)
-        .build()?;
+        let flags = if p.insensitive { "i" } else { "" };
+        let fast_pattern = format!("(?m{flags})(?:{})", p.out);
+        let guarded_pattern = format!("{fast_pattern}(?!\\p{{M}})");
+        let fast_regex = RegexBuilder::new(&fast_pattern)
+            .backtrack_limit(1_000_000)
+            .build()?;
         Ok(Self {
-            regex,
+            fast_regex,
+            guarded_pattern,
+            guarded_regex: OnceLock::new(),
             starts: p.starts,
             ends: p.ends,
             end_anchor: p.end_anchor,
         })
+    }
+    fn regex_for_text(&self, text: &str) -> Result<&Regex> {
+        let has_marks = !text.is_ascii() && COMBINING_MARK.is_match(text).unwrap_or(true);
+        if !has_marks {
+            return Ok(&self.fast_regex);
+        }
+        let compiled = self.guarded_regex.get_or_init(|| {
+            RegexBuilder::new(&self.guarded_pattern)
+                .backtrack_limit(1_000_000)
+                .build()
+                .map_err(|e| e.to_string())
+        });
+        compiled.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
     }
     pub fn navigation_ranges(&self, text: &str) -> Result<Vec<Range<usize>>> {
         let mut ranges = self.ranges(text)?;
@@ -191,37 +250,47 @@ impl SearchMatcher {
         Ok(ranges)
     }
     pub fn ranges(&self, text: &str) -> Result<Vec<Range<usize>>> {
+        let regex = self.regex_for_text(text)?;
         let mut ranges = Vec::new();
         let text = text.strip_suffix('\n').unwrap_or(text);
+        let simple = self.starts.is_empty() && self.ends.is_empty();
         let mut position = 0;
         while position <= text.len() {
-            let Some(captures) = self.regex.captures_from_pos(text, position)? else {
-                break;
+            let (whole_start, whole_end, from, to) = if simple {
+                let Some(m) = regex.find_from_pos(text, position)? else {
+                    break;
+                };
+                (m.start(), m.end(), m.start(), m.end())
+            } else {
+                let Some(captures) = regex.captures_from_pos(text, position)? else {
+                    break;
+                };
+                let whole = captures.get(0).unwrap();
+                let from = self
+                    .starts
+                    .iter()
+                    .filter_map(|n| captures.name(n).map(|m| m.start()))
+                    .next_back()
+                    .unwrap_or(whole.start());
+                let to = self
+                    .ends
+                    .iter()
+                    .filter_map(|n| captures.name(n).map(|m| m.start()))
+                    .next_back()
+                    .unwrap_or(whole.end());
+                (whole.start(), whole.end(), from, to)
             };
-            let whole = captures.get(0).unwrap();
-            let from = self
-                .starts
-                .iter()
-                .filter_map(|n| captures.name(n).map(|m| m.start()))
-                .next_back()
-                .unwrap_or(whole.start());
-            let to = self
-                .ends
-                .iter()
-                .filter_map(|n| captures.name(n).map(|m| m.start()))
-                .next_back()
-                .unwrap_or(whole.end());
             if from <= to {
                 ranges.push(from..to);
             }
             ensure!(ranges.len() <= 100_000, "Too many search matches");
-            if whole.start() == whole.end() {
-                if whole.end() == text.len() {
+            if whole_start == whole_end {
+                if whole_end == text.len() {
                     break;
                 }
-                position = next(text, whole.end());
+                position = next(text, whole_end);
             } else {
-                position = whole.end();
+                position = whole_end;
             }
         }
         Ok(ranges)

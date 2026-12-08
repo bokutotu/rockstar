@@ -149,19 +149,29 @@ impl Tab {
         if !self.items.iter().any(|entry| entry.id() == id) {
             if let OpenItem::File(buffer) = &item {
                 // The item bar must update even when no pane displays this buffer.
-                let mut before = buffer.read(cx).text.clone();
+                let mut dirty = buffer.read(cx).dirty();
                 let id = buffer.entity_id();
-                cx.observe(buffer, move |this, buffer, cx| {
-                    let after = buffer.read(cx).text.clone();
-                    if before != after {
-                        this.vim.update(cx, |vim, _| {
-                            for location in vim.marks.values_mut() {
-                                location.remap(id, &before, &after);
-                            }
-                        });
-                        before = after;
+                cx.subscribe(
+                    buffer,
+                    move |this, _, event: &crate::file_buffer::BufferEvent, cx| {
+                        if let crate::file_buffer::BufferEvent::TextChanged(change) = event
+                            && !this.vim.read(cx).marks.is_empty()
+                        {
+                            this.vim.update(cx, |vim, _| {
+                                for location in vim.marks.values_mut() {
+                                    location.remap_with_change(id, change);
+                                }
+                            });
+                        }
+                    },
+                )
+                .detach();
+                cx.observe(buffer, move |_, buffer, cx| {
+                    let next = buffer.read(cx).dirty();
+                    if next != dirty {
+                        dirty = next;
+                        cx.notify();
                     }
-                    cx.notify();
                 })
                 .detach();
                 self.watches

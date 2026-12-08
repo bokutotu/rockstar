@@ -3,7 +3,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -11,13 +14,14 @@ use gpui_kit::{Context, Entity, EntityId, EventEmitter};
 
 pub(crate) enum BufferEvent {
     Saved(String),
+    TextChanged(TextChange),
 }
 
 impl EventEmitter<BufferEvent> for FileBuffer {}
 
 mod history;
 use history::UndoTree;
-pub(crate) use history::{BufferPositions, map_position};
+pub(crate) use history::{BufferPositions, TextChange, compute_text_change, map_position};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DiskState {
@@ -29,7 +33,7 @@ pub(crate) enum DiskState {
 pub(crate) struct FileBuffer {
     pub(crate) path: PathBuf,
     pub(crate) text: String,
-    line_starts: Vec<usize>,
+    line_starts: Arc<[usize]>,
     pub(crate) version: i32,
     pub(crate) lsp: Option<Entity<crate::lsp::DocumentBinding>>,
     /// The exact bytes decoded from disk, including BOM and line endings.
@@ -46,7 +50,7 @@ pub(crate) struct FileBuffer {
     pub(crate) disk_epoch: u64,
 }
 
-fn compute_line_starts(text: &str) -> Vec<usize> {
+fn compute_line_starts(text: &str) -> Arc<[usize]> {
     let mut starts = Vec::with_capacity(text.len() / 40 + 1);
     starts.push(0);
     for (i, &b) in text.as_bytes().iter().enumerate() {
@@ -54,7 +58,7 @@ fn compute_line_starts(text: &str) -> Vec<usize> {
             starts.push(i + 1);
         }
     }
-    starts
+    Arc::from(starts)
 }
 
 impl FileBuffer {
@@ -219,9 +223,11 @@ impl FileBuffer {
         self.saved_text = contents;
         self.saved_normalized = self.text.clone();
         self.is_dirty = false;
-        self.line_starts = compute_line_starts(&self.text);
+        let new_line_starts = compute_line_starts(&self.text);
+        let old_line_starts = std::mem::replace(&mut self.line_starts, Arc::clone(&new_line_starts));
         self.undo = UndoTree::new(&self.text);
         self.positions.remap(&before, &self.text);
+        let change = compute_text_change(&before, &self.text, old_line_starts, new_line_starts);
         self.insert_group = None;
         self.replay_group = None;
         self.version = self
@@ -230,6 +236,7 @@ impl FileBuffer {
             .expect("document version exhausted");
         self.disk_epoch += 1;
         self.disk_state = DiskState::Current;
+        cx.emit(BufferEvent::TextChanged(change));
         cx.notify();
     }
 
@@ -265,13 +272,16 @@ impl FileBuffer {
         self.undo.remember_removed_marks(removed);
         self.insert_group = insert.then_some(source);
         self.replay_group = replay;
+        let new_line_starts = compute_line_starts(&text);
+        let old_line_starts = std::mem::replace(&mut self.line_starts, Arc::clone(&new_line_starts));
+        let change = compute_text_change(&self.text, &text, old_line_starts, new_line_starts);
         self.text = text;
-        self.line_starts = compute_line_starts(&self.text);
         self.is_dirty = self.text != self.saved_normalized;
         self.version = self
             .version
             .checked_add(1)
             .expect("document version exhausted");
+        cx.emit(BufferEvent::TextChanged(change));
         cx.notify();
     }
 
@@ -300,13 +310,16 @@ impl FileBuffer {
         for (name, at) in self.undo.take_restored_marks() {
             self.positions.marks.entry(name).or_insert(at);
         }
+        let new_line_starts = compute_line_starts(&text);
+        let old_line_starts = std::mem::replace(&mut self.line_starts, Arc::clone(&new_line_starts));
+        let change = compute_text_change(&self.text, &text, old_line_starts, new_line_starts);
         self.text = text;
-        self.line_starts = compute_line_starts(&self.text);
         self.is_dirty = self.text != self.saved_normalized;
         self.version = self
             .version
             .checked_add(1)
             .expect("document version exhausted");
+        cx.emit(BufferEvent::TextChanged(change));
         cx.notify();
         cursor
     }

@@ -122,7 +122,6 @@ impl WorkspaceWindow {
                 cx,
             )
         });
-        cx.observe(&tab, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&tab, window, |this, tab, action: &TabAction, window, cx| {
             if this.active_tab() != *tab {
                 return;

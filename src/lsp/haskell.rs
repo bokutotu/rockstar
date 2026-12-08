@@ -99,7 +99,7 @@ impl ServerAdapter for HaskellAdapter {
             });
             queue_message(
                 writer,
-                &json!({
+                json!({
                     "jsonrpc": "2.0",
                     "method": "workspace/didChangeConfiguration",
                     "params": { "settings": self.settings }
@@ -121,7 +121,7 @@ impl ServerAdapter for HaskellAdapter {
         }
     }
 
-    fn on_client_message(&mut self, method: &str, _: &Value, _: &mpsc::SyncSender<Value>) {
+    fn on_client_message(&mut self, method: &str, _: &mpsc::SyncSender<Value>) {
         if method == "textDocument/didSave"
             && let Some(watcher) = &self.watcher
         {

@@ -199,10 +199,10 @@ impl BufferPositions {
             }
         });
         for at in self.marks.values_mut().chain(self.changes.iter_mut()) {
-            *at = mapped(new, *at, first, old_end, new_end);
+            *at = map_offset(new, *at, first, old_end, new_end);
         }
         if let Some((at, _)) = &mut self.line_undo {
-            *at = line_start(new, mapped(new, *at, first, old_end, new_end));
+            *at = line_start(new, map_offset(new, *at, first, old_end, new_end));
         }
         removed
     }
@@ -247,11 +247,46 @@ fn clamp(text: &str, offset: usize) -> usize {
 fn line_start(text: &str, offset: usize) -> usize {
     text[..clamp(text, offset)].rfind('\n').map_or(0, |i| i + 1)
 }
+pub(crate) struct TextChange {
+    pub old_line_starts: std::sync::Arc<[usize]>,
+    pub old_len: usize,
+    pub new_line_starts: std::sync::Arc<[usize]>,
+    pub new_len: usize,
+    pub first: usize,
+    pub old_end: usize,
+    pub new_end: usize,
+}
+
+pub(crate) fn compute_text_change(
+    old: &str,
+    new: &str,
+    old_line_starts: std::sync::Arc<[usize]>,
+    new_line_starts: std::sync::Arc<[usize]>,
+) -> TextChange {
+    let (first, old_end, new_end) = changed_range(old, new);
+    TextChange {
+        old_line_starts,
+        old_len: old.len(),
+        new_line_starts,
+        new_len: new.len(),
+        first,
+        old_end,
+        new_end,
+    }
+}
+
 pub(crate) fn map_position(old: &str, new: &str, offset: usize) -> usize {
     let (first, old_end, new_end) = changed_range(old, new);
-    mapped(new, offset, first, old_end, new_end)
+    map_offset(new, offset, first, old_end, new_end)
 }
-fn mapped(new: &str, offset: usize, first: usize, old_end: usize, new_end: usize) -> usize {
+
+pub(crate) fn map_offset(
+    new: &str,
+    offset: usize,
+    first: usize,
+    old_end: usize,
+    new_end: usize,
+) -> usize {
     clamp(
         new,
         if offset < first {

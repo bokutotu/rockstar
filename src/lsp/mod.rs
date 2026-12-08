@@ -103,6 +103,7 @@ impl DocumentBinding {
                     let _ = this.session.notify("textDocument/didSave", params);
                 }
             }
+            BufferEvent::TextChanged(_) => {}
         })
         .detach();
         Self {

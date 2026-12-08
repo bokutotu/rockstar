@@ -242,7 +242,7 @@ pub(crate) struct FileTree {
     scan_failed: bool,
     watch: FsWatch,
     window: AnyWindowHandle,
-    _scan_retry: Task<()>,
+    scan_retry: Option<Task<()>>,
 }
 impl EventEmitter<OpenFile> for FileTree {}
 impl Focusable for FileTree {
@@ -278,22 +278,6 @@ impl FileTree {
             }
         })
         .detach();
-        let scan_retry = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this
-                    .update(cx, |this, cx| {
-                        // Traversal failures are separate from OS watch failures.
-                        if this.scan_failed {
-                            this.request_refresh(cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
         let mut tree = Self {
             root,
             git: Default::default(),
@@ -312,10 +296,25 @@ impl FileTree {
             scan_failed: false,
             watch,
             window: window.window_handle(),
-            _scan_retry: scan_retry,
+            scan_retry: None,
         };
         tree.refresh(cx);
         tree
+    }
+    fn schedule_scan_retry(&mut self, cx: &mut Context<Self>) {
+        if self.scan_retry.is_some() || !self.scan_failed {
+            return;
+        }
+        self.scan_retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.scan_retry = None;
+                // Traversal and git status failures are separate from OS watch failures.
+                if this.scan_failed {
+                    this.request_refresh(cx);
+                }
+            });
+        }));
     }
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
         if cx.global::<Mode>().is_overlay() {
@@ -381,6 +380,11 @@ impl FileTree {
                     match result {
                         Ok(snapshot) => {
                             this.scan_failed = snapshot.git.error.is_some();
+                            if !this.scan_failed {
+                                this.scan_retry = None;
+                            } else {
+                                this.schedule_scan_retry(cx);
+                            }
                             this.apply_snapshot(snapshot, reveal.as_deref(), cx);
                         }
                         Err(error) => {
@@ -397,6 +401,7 @@ impl FileTree {
                             }
                             this.scan_failed = true;
                             this.loading = false;
+                            this.schedule_scan_retry(cx);
                             cx.notify();
                         }
                     }

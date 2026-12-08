@@ -127,30 +127,112 @@ pub(crate) fn mention_text(path: &str) -> String {
 
 /// Returns up to `limit` paths matching `query`, best first.
 pub(crate) fn fuzzy_match(paths: &[String], query: &str, limit: usize) -> Vec<String> {
-    let query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if limit == 0 {
+        return Vec::new();
+    }
+    let query_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let query_str: String = query_chars.iter().collect();
+    let query_ascii = query_str.is_ascii().then_some(query_str.as_bytes());
     let mut scored: Vec<(i64, &String)> = paths
         .iter()
-        .filter_map(|path| score(&query, path).map(|score| (score, path)))
+        .filter_map(|path| {
+            score(&query_chars, &query_str, query_ascii, path).map(|score| (score, path))
+        })
         .collect();
-    scored.sort_by(|(a_score, a), (b_score, b)| {
+    let cmp = |(a_score, a): &(i64, &String), (b_score, b): &(i64, &String)| {
         b_score
             .cmp(a_score)
             .then_with(|| a.len().cmp(&b.len()))
             .then_with(|| a.cmp(b))
-    });
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, path)| path.clone())
-        .collect()
+    };
+    if limit < scored.len() {
+        scored.select_nth_unstable_by(limit - 1, cmp);
+        scored.truncate(limit);
+    }
+    scored.sort_by(cmp);
+    scored.into_iter().map(|(_, path)| path.clone()).collect()
+}
+
+fn starts_with_ascii_lower(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack.len() >= needle_lower.len()
+        && haystack
+            .iter()
+            .zip(needle_lower)
+            .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+}
+
+fn contains_ascii_lower(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let last_start = haystack.len() - needle_lower.len();
+    for i in 0..=last_start {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i + 1..i + needle_lower.len()]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Scores `path` against a lowercase `query`; `None` if it does not match.
-fn score(query: &[char], path: &str) -> Option<i64> {
+fn score(query: &[char], query_str: &str, query_ascii: Option<&[u8]>, path: &str) -> Option<i64> {
     let depth = path.trim_end_matches('/').matches('/').count() as i64;
     if query.is_empty() {
         // Without a query, show the shallowest entries first.
         return Some(-depth * 10);
+    }
+
+    if let Some(qb) = query_ascii
+        && path.is_ascii()
+    {
+        let bytes = path.as_bytes();
+        let name_start = bytes[..bytes.len().saturating_sub(1)]
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(0, |index| index + 1);
+
+        let mut score = 0i64;
+        let mut next = 0;
+        let mut previous: Option<usize> = None;
+        for &wanted in qb {
+            let offset = bytes[next..]
+                .iter()
+                .position(|&b| b.to_ascii_lowercase() == wanted)?;
+            let index = next + offset;
+            let at_word_start =
+                index == 0 || matches!(bytes[index - 1], b'/' | b'_' | b'-' | b'.' | b' ');
+            score += 1;
+            if at_word_start {
+                score += 8;
+            }
+            if previous.is_some_and(|previous| previous + 1 == index) {
+                score += 5;
+            }
+            if index >= name_start {
+                score += 2;
+            }
+            previous = Some(index);
+            next = index + 1;
+        }
+
+        let name = &bytes[name_start..];
+        if starts_with_ascii_lower(name, qb) {
+            score += 40;
+        } else if contains_ascii_lower(name, qb) {
+            score += 25;
+        } else if contains_ascii_lower(bytes, qb) {
+            score += 15;
+        }
+        return Some(score - depth);
     }
 
     let chars: Vec<char> = path.chars().flat_map(char::to_lowercase).collect();
@@ -180,13 +262,12 @@ fn score(query: &[char], path: &str) -> Option<i64> {
         next = index + 1;
     }
 
-    let query: String = query.iter().collect();
     let name: String = chars[name_start..].iter().collect();
-    if name.starts_with(&query) {
+    if name.starts_with(query_str) {
         score += 40;
-    } else if name.contains(&query) {
+    } else if name.contains(query_str) {
         score += 25;
-    } else if chars.iter().collect::<String>().contains(&query) {
+    } else if chars.iter().collect::<String>().contains(query_str) {
         score += 15;
     }
     Some(score - depth)
