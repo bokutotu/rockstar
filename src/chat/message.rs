@@ -1,6 +1,8 @@
 use std::path::Path;
 use gpui_kit::{
-    App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Role,
+    StatefulInteractiveElement as _, Styled as _,
+    base::{TestSupportExt as _, TextViewState},
     component::ActiveTheme as _, div, prelude::FluentBuilder as _, px, rgb, rgba,
 };
 
@@ -42,6 +44,11 @@ impl ChatMessage {
         content.shutdown(cx);
     }
 
+    pub(super) fn document(&self) -> &Entity<TextViewState> {
+        let (Self::User(content) | Self::Assistant(content)) = self;
+        content.document()
+    }
+
     pub(super) fn view(
         &self,
         index: usize,
@@ -55,6 +62,7 @@ impl ChatMessage {
         };
         div()
             .id(("message", index))
+            .role(Role::Article)
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -72,5 +80,6 @@ impl ChatMessage {
                     .child(label),
             )
             .child(markdown.view(Some(on_link)))
+            .test_support()
     }
 }

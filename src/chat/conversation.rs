@@ -3,9 +3,9 @@ use std::{
     sync::Arc,
 };
 use gpui_kit::{
-    Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, Keystroke,
-    ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window,
-    div, px,
+    Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, Keystroke, ListAlignment,
+    ListOffset, ListState, ParentElement as _, Pixels, Render, Styled as _, Subscription, Window,
+    base::TestSupportExt as _, div, list, prelude::FluentBuilder as _, px,
 };
 
 use crate::{agent::Message, markdown::{LinkHandler, OpenLink}, mode::Mode};
@@ -15,13 +15,28 @@ use super::{
     session::{ChatSession, ConversationChange},
 };
 
+/// Pre-measure roughly one viewport above and below so rapid scrolling and
+/// page jumps land on measured messages without measuring the whole history.
+const OVERDRAW: Pixels = px(1000.);
+
+#[derive(Clone, Copy)]
+enum ScrollTarget {
+    Item(usize),
+    End,
+}
+
+struct MessageEntry {
+    message: ChatMessage,
+    _document: Subscription,
+}
+
 /// Markdown rendering and scroll state belong to a pane, not to the session.
 pub(super) struct ConversationView {
-    messages: Vec<ChatMessage>,
-    scroll: ScrollHandle,
+    messages: Vec<MessageEntry>,
+    list: ListState,
     /// None follows the latest message; a cursor pauses automatic scrolling.
     current: Option<usize>,
-    pending_scroll: Option<usize>,
+    pending_scroll: Option<ScrollTarget>,
     base: PathBuf,
     visible: bool,
 }
@@ -29,7 +44,7 @@ pub(super) struct ConversationView {
 impl ConversationView {
     pub(super) fn new(session: &Entity<ChatSession>, base: &Path, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
-            for message in &this.messages { message.shutdown(cx); }
+            for entry in &this.messages { entry.message.shutdown(cx); }
         }).detach();
         cx.observe_global::<Mode>(|_, cx| cx.notify()).detach();
         let messages: Vec<_> = session
@@ -37,35 +52,58 @@ impl ConversationView {
             .messages
             .clone()
             .into_iter()
-            .map(|message| ChatMessage::new(message, base, cx))
+            .map(|message| Self::make_entry(message, base, true, cx))
             .collect();
+        let list = ListState::new(messages.len(), ListAlignment::Top, OVERDRAW);
+        let weak = cx.entity().downgrade();
+        list.set_scroll_handler(move |event, _, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.pause_following_at(event.visible_range.start);
+                cx.notify();
+            });
+        });
         cx.subscribe(session, |this, _, change, cx| {
             match change {
                 ConversationChange::Reset(messages) => {
-                    for message in &this.messages { message.shutdown(cx); }
-                    this.messages = messages.iter().cloned().map(|message| {
-                        let message = ChatMessage::new(message, &this.base, cx);
-                        message.set_visible(this.visible, cx);
-                        message
-                    }).collect();
-                    this.scroll = ScrollHandle::new();
+                    for entry in &this.messages { entry.message.shutdown(cx); }
+                    let base = this.base.clone();
+                    let visible = this.visible;
+                    this.messages = messages
+                        .iter()
+                        .cloned()
+                        .map(|message| Self::make_entry(message, &base, visible, cx))
+                        .collect();
+                    this.list.reset(this.messages.len());
                     this.current = None;
-                    this.pending_scroll = None;
+                    this.pending_scroll = Some(ScrollTarget::End);
                 }
                 ConversationChange::Append(message) => {
-                    let message = ChatMessage::new(message.clone(), &this.base, cx);
-                    message.set_visible(this.visible, cx);
-                    this.messages.push(message)
+                    let index = this.messages.len();
+                    let base = this.base.clone();
+                    let visible = this.visible;
+                    this.messages.push(Self::make_entry(message.clone(), &base, visible, cx));
+                    if index > 0 {
+                        // The previous last message now renders a bottom gap.
+                        this.list.remeasure_items(index - 1..index);
+                    }
+                    this.list.splice(index..index, 1);
                 }
                 ConversationChange::AppendText(index, text) => {
-                    this.messages[*index].append_text(text, cx)
+                    this.messages[*index].message.append_text(text, cx);
+                    this.list.remeasure_items(*index..*index + 1);
                 }
                 ConversationChange::Replace(index, message) => {
                     let (Message::User(text) | Message::Assistant(text)) = message;
-                    this.messages[*index].set_text(text, cx)
+                    this.messages[*index].message.set_text(text, cx);
+                    this.list.remeasure_items(*index..*index + 1);
                 }
                 ConversationChange::Remove(index) => {
-                    this.messages.remove(*index).shutdown(cx);
+                    this.messages.remove(*index).message.shutdown(cx);
+                    this.list.splice(*index..*index + 1, 0);
+                    if *index == this.messages.len() && *index > 0 {
+                        // The new last message drops its bottom gap.
+                        this.list.remeasure_items(*index - 1..*index);
+                    }
                     if let Some(current) = this.current
                         && *index <= current
                     {
@@ -73,27 +111,51 @@ impl ConversationView {
                             if current > *index { current - 1 } else { current.min(last) }
                         });
                         if let Some(current) = this.current {
-                            this.pending_scroll = Some(current);
+                            this.pending_scroll = Some(ScrollTarget::Item(current));
                         }
                     }
                 }
             }
             if this.current.is_none() {
-                this.pending_scroll = Some(this.messages.len());
+                this.pending_scroll = Some(ScrollTarget::End);
             }
             cx.notify();
         })
         .detach();
-        let scroll = ScrollHandle::new();
-        let pending_scroll = Some(messages.len());
         Self {
             messages,
-            scroll,
+            list,
             current: None,
-            pending_scroll,
+            pending_scroll: Some(ScrollTarget::End),
             base: base.into(),
             visible: true,
         }
+    }
+
+    fn make_entry(
+        message: Message,
+        base: &Path,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) -> MessageEntry {
+        let message = ChatMessage::new(message, base, cx);
+        message.set_visible(visible, cx);
+        let document = message.document().clone();
+        let document_id = document.entity_id();
+        let _document = cx.observe(&document, move |this, _, cx| {
+            if let Some(index) = this
+                .messages
+                .iter()
+                .position(|entry| entry.message.document().entity_id() == document_id)
+            {
+                this.list.remeasure_items(index..index + 1);
+                if this.current.is_none() {
+                    this.pending_scroll = Some(ScrollTarget::End);
+                }
+                cx.notify();
+            }
+        });
+        MessageEntry { message, _document }
     }
 
     pub(super) fn current_message(&self) -> Option<usize> {
@@ -108,13 +170,13 @@ impl ConversationView {
             current.saturating_sub(1)
         };
         self.current = Some(next);
-        self.pending_scroll = Some(next);
+        self.pending_scroll = Some(ScrollTarget::Item(next));
         cx.notify();
     }
 
     pub(super) fn follow_latest(&mut self, cx: &mut Context<Self>) {
         self.current = None;
-        self.pending_scroll = Some(self.messages.len());
+        self.pending_scroll = Some(ScrollTarget::End);
         cx.notify();
     }
 
@@ -123,7 +185,7 @@ impl ConversationView {
             self.follow_latest(cx);
         } else {
             self.current = (!self.messages.is_empty()).then_some(0);
-            self.pending_scroll = Some(0);
+            self.pending_scroll = Some(ScrollTarget::Item(0));
             cx.notify();
         }
     }
@@ -134,14 +196,14 @@ impl ConversationView {
         {
             return false;
         }
-        let height = self.scroll.bounds().size.height.max(px(24.));
+        let height = self.list.viewport_bounds().size.height.max(px(24.));
         let delta = match (key.modifiers.control, key.key.as_str()) {
-            (false, "up") => px(24.),
-            (false, "down") => -px(24.),
-            (false, "pageup") | (true, "b") => height * 0.9,
-            (false, "pagedown") | (true, "f") => -height * 0.9,
-            (true, "u") => height * 0.5,
-            (true, "d") => -height * 0.5,
+            (false, "up") => -px(24.),
+            (false, "down") => px(24.),
+            (false, "pageup") | (true, "b") => -(height * 0.9),
+            (false, "pagedown") | (true, "f") => height * 0.9,
+            (true, "u") => -(height * 0.5),
+            (true, "d") => height * 0.5,
             (false, "home" | "end") => {
                 self.scroll_to_edge(key.key == "end", cx);
                 return true;
@@ -150,23 +212,24 @@ impl ConversationView {
         };
         // Cancel a queued follow request before it reaches the next layout pass.
         self.pending_scroll = None;
-        let mut offset = self.scroll.offset();
-        offset.y = (offset.y + delta).clamp(-self.scroll.max_offset().y, px(0.));
-        self.scroll.set_offset(offset);
-        self.pause_following();
+        self.list.scroll_by(delta);
+        self.pause_following_at(self.list.logical_scroll_top().item_ix);
         cx.notify();
         true
     }
 
-    fn pause_following(&mut self) {
+    fn pause_following_at(&mut self, top_item: usize) {
         self.pending_scroll = None;
-        self.current = self.messages.len().checked_sub(1)
-            .map(|last| self.scroll.top_item().min(last));
+        self.current = self
+            .messages
+            .len()
+            .checked_sub(1)
+            .map(|last| top_item.min(last));
     }
 
     pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.visible = visible;
-        for message in &self.messages { message.set_visible(visible, cx); }
+        for entry in &self.messages { entry.message.set_visible(visible, cx); }
     }
 }
 
@@ -174,40 +237,49 @@ impl EventEmitter<OpenLink> for ConversationView {}
 
 impl Render for ConversationView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(index) = self.pending_scroll.take() {
-            self.scroll.scroll_to_top_of_item(index);
+        if let Some(target) = self.pending_scroll.take() {
+            match target {
+                ScrollTarget::Item(index) => self.list.scroll_to(ListOffset {
+                    item_ix: index,
+                    offset_in_item: px(0.),
+                }),
+                ScrollTarget::End => self.list.scroll_to_end(),
+            }
         }
         let current = (*cx.global::<Mode>() == Mode::Normal)
             .then(|| self.current_message())
             .flatten();
-        let view = cx.entity().downgrade();
+        let view = cx.entity();
+        let link_target = view.downgrade();
         let on_link: LinkHandler = Arc::new(move |link, _, cx| {
-            let _ = view.update(cx, |_, cx| cx.emit(link));
+            let _ = link_target.update(cx, |_, cx| cx.emit(link));
         });
         div()
             .id("conversation")
             .size_full()
             .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .on_scroll(cx.listener(|this, _, _, cx| {
-                this.pause_following();
-                cx.notify();
-            }))
-            .p_6()
-            .children(
-                self.messages
-                    .iter()
-                    .enumerate()
-                    .map(|(index, message)| {
-                        message.view(index, current == Some(index), on_link.clone(), cx)
-                    }),
+            .child(
+                list(self.list.clone(), move |index, _, cx| {
+                    let conversation = view.read(cx);
+                    let Some(entry) = conversation.messages.get(index) else {
+                        return div().into_any_element();
+                    };
+                    let is_last = index + 1 == conversation.messages.len();
+                    div()
+                        .w_full()
+                        .px_6()
+                        .when(!is_last, |item| item.pb_5())
+                        .child(entry.message.view(
+                            index,
+                            current == Some(index),
+                            on_link.clone(),
+                            cx,
+                        ))
+                        .into_any_element()
+                })
+                .size_full()
+                .py_6(),
             )
-            // A tail anchor lets following and navigation replace the same pending
-            // scroll request, so a queued new-message scroll cannot override j/k.
-            .child(div().h_0().flex_shrink_0())
+            .test_support()
     }
 }

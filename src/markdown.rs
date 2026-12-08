@@ -107,6 +107,10 @@ impl MarkdownContent {
     pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.document.read(cx).focus_handle().clone()
     }
+
+    pub(crate) fn document(&self) -> &Entity<TextViewState> {
+        &self.document
+    }
 }
 
 fn should_activate_link(event: &ClickEvent) -> bool {
