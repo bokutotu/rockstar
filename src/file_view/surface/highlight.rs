@@ -152,6 +152,15 @@ impl SourceHighlighter {
         self.pending_generation
     }
 
+    pub(crate) fn clear(&mut self, version: i32) {
+        self.pending_generation += 1;
+        if self.highlighter.is_some() || self.parsed_version != Some(version) {
+            self.highlighter = None;
+            self.parsed_version = Some(version);
+            self.epoch += 1;
+        }
+    }
+
     /// Try to parse synchronously for small files within a tiny budget.
     /// Returns `true` if parsing finished synchronously.
     pub(crate) fn try_sync_parse(&mut self, text: &str, version: i32) -> bool {
@@ -169,12 +178,16 @@ impl SourceHighlighter {
             .unwrap_or_else(|| SyntaxHighlighter::new(self.language));
         let start = Instant::now();
         let ok = hl.update(None, &rope, Some(SYNC_PARSE_TIMEOUT));
-        self.highlighter = Some(hl);
         if ok && start.elapsed() <= SYNC_PARSE_TIMEOUT * 2 {
+            self.highlighter = Some(hl);
             self.parsed_version = Some(version);
             self.epoch += 1;
             true
         } else {
+            // Drop timed-out highlighter so the background parse starts cleanly
+            // without hitting gpui-component's same-Rope equality shortcut.
+            self.highlighter = None;
+            self.parsed_version = None;
             false
         }
     }
@@ -184,9 +197,10 @@ impl SourceHighlighter {
         &mut self,
         generation: u64,
         version: i32,
+        live_version: i32,
         highlighter: SyntaxHighlighter,
     ) -> bool {
-        if generation != self.pending_generation {
+        if generation != self.pending_generation || version != live_version {
             return false;
         }
         self.highlighter = Some(highlighter);
@@ -198,9 +212,13 @@ impl SourceHighlighter {
     pub(crate) fn styles_for_range(
         &self,
         range: Range<usize>,
+        current_version: i32,
         theme: &HighlightTheme,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
         if range.is_empty() || range.len() > MAX_HIGHLIGHT_LINE_BYTES {
+            return Vec::new();
+        }
+        if self.parsed_version != Some(current_version) {
             return Vec::new();
         }
         let Some(hl) = &self.highlighter else {
@@ -237,6 +255,7 @@ pub(crate) struct LineBuildOutput {
 pub(crate) fn build_line_runs(
     line_str: &str,
     line_start: usize,
+    text_version: i32,
     tab_size: usize,
     highlighter: &SourceHighlighter,
     decorations: &LineDecorations<'_>,
@@ -266,7 +285,8 @@ pub(crate) fn build_line_runs(
     }
 
     // Build source-space highlight spans: tree-sitter -> semantic tokens -> diagnostics.
-    let mut styles = highlighter.styles_for_range(line_start..line_end, highlight_theme);
+    let mut styles =
+        highlighter.styles_for_range(line_start..line_end, text_version, highlight_theme);
     if styles.is_empty() && !line_str.is_empty() {
         styles.push((line_start..line_end, HighlightStyle::default()));
     }

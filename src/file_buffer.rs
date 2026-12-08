@@ -22,7 +22,7 @@ impl EventEmitter<BufferEvent> for FileBuffer {}
 
 mod history;
 use history::UndoTree;
-pub(crate) use history::{BufferPositions, TextChange, compute_text_change, map_position};
+pub(crate) use history::{BufferPositions, TextChange, changed_range, map_offset, map_position};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DiskState {
@@ -41,6 +41,7 @@ pub(crate) struct FileBuffer {
     saved_text: String,
     saved_normalized: String,
     is_dirty: bool,
+    clean_undo_node: Option<u64>,
     undo: UndoTree,
     insert_group: Option<EntityId>,
     replay_group: Option<u64>,
@@ -75,7 +76,8 @@ impl FileBuffer {
         let line_starts = compute_line_starts(&text);
         let saved_normalized = text.clone();
         Ok(Self {
-            undo: UndoTree::new(&text),
+            undo: UndoTree::new(),
+            clean_undo_node: Some(0),
             path,
             text,
             line_starts,
@@ -98,7 +100,8 @@ impl FileBuffer {
         let line_starts = compute_line_starts(&text);
         let saved_normalized = text.clone();
         Self {
-            undo: UndoTree::new(&text),
+            undo: UndoTree::new(),
+            clean_undo_node: Some(0),
             path,
             saved_text: text.clone(),
             saved_normalized,
@@ -156,6 +159,10 @@ impl FileBuffer {
         &self.line_starts
     }
 
+    pub(crate) fn line_starts_arc(&self) -> Arc<[usize]> {
+        Arc::clone(&self.line_starts)
+    }
+
     pub(crate) fn serialized(&self) -> String {
         let mut text = if self.saved_text.contains("\r\n") {
             self.text.replace('\n', "\r\n")
@@ -183,6 +190,18 @@ impl FileBuffer {
         cx.notify();
     }
 
+    fn refresh_dirty(&mut self) {
+        if self.clean_undo_node == Some(self.undo.current_id()) {
+            self.is_dirty = false;
+        } else {
+            self.is_dirty =
+                self.text.len() != self.saved_normalized.len() || self.text != self.saved_normalized;
+            if !self.is_dirty {
+                self.clean_undo_node = Some(self.undo.current_id());
+            }
+        }
+    }
+
     pub(crate) fn finish_save(&mut self, written: String, cx: &mut Context<Self>) {
         let normalized = written
             .strip_prefix('\u{feff}')
@@ -190,7 +209,8 @@ impl FileBuffer {
             .replace("\r\n", "\n");
         self.saved_text = written;
         self.saved_normalized = normalized.clone();
-        self.is_dirty = self.text != self.saved_normalized;
+        self.clean_undo_node = None;
+        self.refresh_dirty();
         self.saving = false;
         self.disk_epoch += 1;
         self.disk_state = DiskState::Current;
@@ -231,11 +251,21 @@ impl FileBuffer {
         self.saved_text = contents;
         self.saved_normalized = self.text.clone();
         self.is_dirty = false;
+        self.clean_undo_node = Some(0);
+        let range @ (first, old_end, new_end) = changed_range(&before, &self.text);
         let new_line_starts = compute_line_starts(&self.text);
         let old_line_starts = std::mem::replace(&mut self.line_starts, Arc::clone(&new_line_starts));
-        self.undo = UndoTree::new(&self.text);
-        self.positions.remap(&before, &self.text);
-        let change = compute_text_change(&before, &self.text, old_line_starts, new_line_starts);
+        self.undo = UndoTree::new();
+        self.positions.remap_with_range(&before, &self.text, range);
+        let change = TextChange {
+            old_line_starts,
+            old_len: before.len(),
+            new_line_starts,
+            new_len: self.text.len(),
+            first,
+            old_end,
+            new_end,
+        };
         self.insert_group = None;
         self.replay_group = None;
         self.version = self
@@ -267,30 +297,44 @@ impl FileBuffer {
         insert: bool,
         replay: Option<u64>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<TextChange> {
         if self.text == text {
-            return;
+            return None;
         }
+        let range @ (first, old_end, new_end) = changed_range(&self.text, &text);
         let join = replay.is_some_and(|id| self.replay_group == Some(id))
             || (replay.is_none() && insert && self.insert_group == Some(source));
-        self.undo.record(&text, cursor, after, join);
+        if join && self.clean_undo_node == Some(self.undo.current_id()) {
+            self.clean_undo_node = None;
+        }
+        self.undo
+            .record(&self.text, &text, range, cursor, after, join);
         let removed = self
             .positions
-            .changed(&self.text, &text, cursor, after, join);
+            .changed_with_range(&self.text, &text, range, cursor, after, join);
         self.undo.remember_removed_marks(removed);
         self.insert_group = insert.then_some(source);
         self.replay_group = replay;
         let new_line_starts = compute_line_starts(&text);
         let old_line_starts = std::mem::replace(&mut self.line_starts, Arc::clone(&new_line_starts));
-        let change = compute_text_change(&self.text, &text, old_line_starts, new_line_starts);
+        let change = TextChange {
+            old_line_starts,
+            old_len: self.text.len(),
+            new_line_starts,
+            new_len: text.len(),
+            first,
+            old_end,
+            new_end,
+        };
         self.text = text;
-        self.is_dirty = self.text != self.saved_normalized;
+        self.refresh_dirty();
         self.version = self
             .version
             .checked_add(1)
             .expect("document version exhausted");
-        cx.emit(BufferEvent::TextChanged(change));
+        cx.emit(BufferEvent::TextChanged(change.clone()));
         cx.notify();
+        Some(change)
     }
 
     pub(crate) fn undo(
@@ -298,8 +342,8 @@ impl FileBuffer {
         _cursor: usize,
         redo: bool,
         cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        let state = self.undo.step(redo)?;
+    ) -> Option<(usize, TextChange)> {
+        let state = self.undo.step(&self.text, redo)?;
         Some(self.restore(state, cx))
     }
     pub(crate) fn undo_time(
@@ -307,29 +351,42 @@ impl FileBuffer {
         newer: bool,
         count: usize,
         cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        let state = self.undo.time(newer, count)?;
+    ) -> Option<(usize, TextChange)> {
+        let state = self.undo.time(&self.text, newer, count)?;
         Some(self.restore(state, cx))
     }
-    fn restore(&mut self, (text, cursor): (String, usize), cx: &mut Context<Self>) -> usize {
+    fn restore(
+        &mut self,
+        (text, cursor): (String, usize),
+        cx: &mut Context<Self>,
+    ) -> (usize, TextChange) {
         self.insert_group = None;
         self.replay_group = None;
-        self.positions.remap(&self.text, &text);
+        let range @ (first, old_end, new_end) = changed_range(&self.text, &text);
+        self.positions.remap_with_range(&self.text, &text, range);
         for (name, at) in self.undo.take_restored_marks() {
             self.positions.marks.entry(name).or_insert(at);
         }
         let new_line_starts = compute_line_starts(&text);
         let old_line_starts = std::mem::replace(&mut self.line_starts, Arc::clone(&new_line_starts));
-        let change = compute_text_change(&self.text, &text, old_line_starts, new_line_starts);
+        let change = TextChange {
+            old_line_starts,
+            old_len: self.text.len(),
+            new_line_starts,
+            new_len: text.len(),
+            first,
+            old_end,
+            new_end,
+        };
         self.text = text;
-        self.is_dirty = self.text != self.saved_normalized;
+        self.refresh_dirty();
         self.version = self
             .version
             .checked_add(1)
             .expect("document version exhausted");
-        cx.emit(BufferEvent::TextChanged(change));
+        cx.emit(BufferEvent::TextChanged(change.clone()));
         cx.notify();
-        cursor
+        (cursor, change)
     }
 }
 

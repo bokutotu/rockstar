@@ -267,7 +267,9 @@ impl FileView {
             self.command_error = Some("No diagnostics".into());
             return;
         };
-        let text = &self.buffer.read(cx).text;
+        let buf = self.buffer.read(cx);
+        let text = &buf.text;
+        let starts = buf.line_starts();
         let encoding = doc.read(cx).session.encoding();
         let mut diagnostics: Vec<_> = doc
             .read(cx)
@@ -277,7 +279,7 @@ impl FileView {
             .iter()
             .filter_map(|d| {
                 encoding
-                    .offset(text, d.range.start)
+                    .offset_with_starts(text, starts, d.range.start)
                     .ok()
                     .map(|at| (at, d.message.clone()))
             })
@@ -376,17 +378,44 @@ impl FileView {
         let path = self.buffer.read(cx).path.parent()?.join(name);
         Some((path, line))
     }
-    pub(super) fn remap_folds(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+    pub(super) fn remap_folds_with_change(
+        &mut self,
+        change: &file_buffer::TextChange,
+        new: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.folds.is_empty() {
+            return;
+        }
+        let old_starts = &change.old_line_starts;
+        let new_starts = &change.new_line_starts;
+        let last_old_row = old_starts
+            .partition_point(|&s| s <= change.old_len.saturating_sub(1))
+            .saturating_sub(1);
         for (range, _) in &mut self.folds {
-            let from = line_at(old, range.start);
-            let to = if range.end > row(old, old.len().saturating_sub(1)) {
-                old.len()
+            let from = old_starts
+                .get(range.start)
+                .copied()
+                .unwrap_or(change.old_len);
+            let to = if range.end > last_old_row {
+                change.old_len
             } else {
-                line_at(old, range.end)
+                old_starts
+                    .get(range.end)
+                    .copied()
+                    .unwrap_or(change.old_len)
             };
-            range.start = row(new, file_buffer::map_position(old, new, from));
-            let end = file_buffer::map_position(old, new, to);
-            range.end = row(new, end) + usize::from(end == new.len() && !new.ends_with('\n'));
+            let new_from =
+                file_buffer::map_offset(new, from, change.first, change.old_end, change.new_end);
+            let new_to =
+                file_buffer::map_offset(new, to, change.first, change.old_end, change.new_end);
+            range.start = new_starts
+                .partition_point(|&s| s <= new_from)
+                .saturating_sub(1);
+            range.end = new_starts
+                .partition_point(|&s| s <= new_to)
+                .saturating_sub(1)
+                + usize::from(new_to == new.len() && !new.ends_with('\n'));
         }
         self.folds.retain(|(range, _)| range.end > range.start + 1);
         self.publish_folds(cx);

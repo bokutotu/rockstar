@@ -195,7 +195,12 @@ impl FileView {
             (buf.version, buf.text.len())
         };
         let language = self.surface.highlighter.language();
-        if language == "plain" || language == "text" || text_len == 0 {
+        if language == "plain" || language == "text" {
+            return;
+        }
+        if text_len == 0 {
+            self.surface.highlighter.clear(version);
+            self.surface.highlight_task = None;
             return;
         }
         let generation = self.surface.highlighter.next_generation();
@@ -212,7 +217,10 @@ impl FileView {
         self.surface.highlight_task = Some(cx.spawn_in(window, async move |this, cx| {
             bg.timer(HIGHLIGHT_DEBOUNCE).await;
             let still_current = this
-                .read_with(cx, |this, _| this.surface.highlighter.generation() == generation)
+                .read_with(cx, |this, cx| {
+                    this.surface.highlighter.generation() == generation
+                        && this.buffer.read(cx).version == version
+                })
                 .unwrap_or(false);
             if !still_current {
                 return;
@@ -221,10 +229,11 @@ impl FileView {
                 .spawn(async move { parse_in_background(language, text) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let live_version = this.buffer.read(cx).version;
                 if this
                     .surface
                     .highlighter
-                    .apply_parsed(generation, version, parsed)
+                    .apply_parsed(generation, version, live_version, parsed)
                 {
                     cx.notify();
                 }
@@ -364,12 +373,11 @@ impl FileView {
     fn undo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.insert = None;
         self.change = None;
-        let before = self.buffer.read(cx).text.clone();
-        let cursor = self
+        let result = self
             .buffer
             .update(cx, |buffer, cx| buffer.undo(self.vim.cursor, redo, cx));
-        if let Some(cursor) = cursor {
-            self.restore_view(&before, cursor, window, cx);
+        if let Some((cursor, change)) = result {
+            self.restore_view(&change, cursor, window, cx);
         }
     }
 }

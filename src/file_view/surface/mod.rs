@@ -39,7 +39,9 @@ pub(crate) struct ScrollbarDrag {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SurfaceMetrics {
     pub visible_lines: Vec<usize>,
+    #[cfg(test)]
     pub gutter_rows: Vec<(usize, String, f32)>,
+    #[cfg(test)]
     pub body_rows: Vec<(usize, f32)>,
     pub gutter_bounds: Bounds<Pixels>,
     pub gutter_clip: Bounds<Pixels>,

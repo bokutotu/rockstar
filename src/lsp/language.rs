@@ -85,15 +85,36 @@ impl Encoding {
             other => bail!("Unsupported LSP position encoding: {other}"),
         }
     }
-    fn width(self, c: char) -> usize {
+    pub(crate) fn width(self, c: char) -> usize {
         match self {
             Self::Utf8 => c.len_utf8(),
             Self::Utf16 => c.len_utf16(),
             Self::Utf32 => 1,
         }
     }
+    pub(crate) fn position_with_starts(
+        self,
+        text: &str,
+        line_starts: &[usize],
+        offset: usize,
+    ) -> Result<Position> {
+        if offset > text.len() || !text.is_char_boundary(offset) {
+            bail!("Invalid source offset {offset}");
+        }
+        let line = line_starts
+            .partition_point(|&s| s <= offset)
+            .saturating_sub(1);
+        let start = line_starts.get(line).copied().unwrap_or(0);
+        let slice = &text[start..offset];
+        let character = if self == Self::Utf8 || slice.is_ascii() {
+            slice.len()
+        } else {
+            slice.chars().map(|c| self.width(c)).sum()
+        };
+        Ok(Position::new(line.try_into()?, character.try_into()?))
+    }
     pub(crate) fn position(self, text: &str, offset: usize) -> Result<Position> {
-        if !text.is_char_boundary(offset) {
+        if offset > text.len() || !text.is_char_boundary(offset) {
             bail!("Invalid source offset {offset}");
         }
         let prefix = &text[..offset];
@@ -107,6 +128,40 @@ impl Encoding {
                 .sum::<usize>()
                 .try_into()?,
         ))
+    }
+    pub(crate) fn offset_with_starts(
+        self,
+        text: &str,
+        line_starts: &[usize],
+        pos: Position,
+    ) -> Result<usize> {
+        let line_idx = pos.line as usize;
+        let &start = line_starts
+            .get(line_idx)
+            .ok_or_else(|| anyhow!("LSP line {} is outside the document", pos.line))?;
+        let raw_end = line_starts
+            .get(line_idx + 1)
+            .map_or(text.len(), |&next| next.saturating_sub(1));
+        let line = text[start..raw_end.max(start)].trim_end_matches('\r');
+        let target = pos.character as usize;
+        if line.is_ascii() {
+            if target <= line.len() {
+                return Ok(start + target);
+            }
+            bail!("Invalid LSP character position: {pos:?}");
+        }
+        let mut units = 0;
+        for (i, c) in line.char_indices() {
+            if units == target {
+                return Ok(start + i);
+            }
+            units += self.width(c);
+        }
+        if units == target {
+            Ok(start + line.len())
+        } else {
+            bail!("Invalid LSP character position: {pos:?}")
+        }
     }
     pub(crate) fn offset(self, text: &str, pos: Position) -> Result<usize> {
         let start = if pos.line == 0 {
@@ -135,6 +190,19 @@ impl Encoding {
             bail!("Invalid LSP character position: {pos:?}")
         }
     }
+    pub(crate) fn range_with_starts(
+        self,
+        text: &str,
+        line_starts: &[usize],
+        range: lsp_types::Range,
+    ) -> Result<Range<usize>> {
+        let start = self.offset_with_starts(text, line_starts, range.start)?;
+        let end = self.offset_with_starts(text, line_starts, range.end)?;
+        if start > end {
+            bail!("Reversed LSP range");
+        }
+        Ok(start..end)
+    }
     pub(crate) fn range(self, text: &str, range: lsp_types::Range) -> Result<Range<usize>> {
         let start = self.offset(text, range.start)?;
         let end = self.offset(text, range.end)?;
@@ -145,26 +213,24 @@ impl Encoding {
     }
 }
 
-pub(crate) fn change(old: &str, new: &str, encoding: Encoding, incremental: bool) -> Result<Value> {
+pub(crate) fn change_with_starts(
+    old: &str,
+    old_starts: &[usize],
+    new: &str,
+    encoding: Encoding,
+    incremental: bool,
+) -> Result<Value> {
     if !incremental {
         return Ok(json!({"text":new}));
     }
-    let prefix = old
-        .chars()
-        .zip(new.chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum::<usize>();
-    let suffix = old[prefix..]
-        .chars()
-        .rev()
-        .zip(new[prefix..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum::<usize>();
-    Ok(
-        json!({"range":{"start":encoding.position(old,prefix)?,"end":encoding.position(old,old.len()-suffix)?},"text":&new[prefix..new.len()-suffix]}),
-    )
+    let (prefix, old_end, new_end) = crate::file_buffer::changed_range(old, new);
+    Ok(json!({
+        "range": {
+            "start": encoding.position_with_starts(old, old_starts, prefix)?,
+            "end": encoding.position_with_starts(old, old_starts, old_end)?
+        },
+        "text": &new[prefix..new_end]
+    }))
 }
 
 /// Validate every edit before changing anything. Positions refer to the same snapshot.

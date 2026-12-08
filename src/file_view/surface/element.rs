@@ -1,5 +1,5 @@
 //! Single-pass GPUI Element rendering text, overlays, cursor, gutter, and scrollbars in lockstep.
-use std::ops::Range;
+use std::{ops::Range, sync::LazyLock};
 
 use gpui_kit::{
     App, Bounds, ContentMask, CursorStyle, Element, ElementId, ElementInputHandler, Entity, Font,
@@ -19,6 +19,24 @@ use crate::{
 };
 
 const EDITOR_LINE_HEIGHT_FACTOR: f32 = 1.5;
+
+static FONT_FALLBACKS: LazyLock<FontFallbacks> = LazyLock::new(|| {
+    FontFallbacks::from_fonts(vec![
+        "Noto Sans CJK JP".into(),
+        "Noto Color Emoji".into(),
+    ])
+});
+
+#[derive(Clone, Copy)]
+struct PaintPalette {
+    editor_bg: Hsla,
+    gutter_bg: Hsla,
+    active_line_bg: Option<Hsla>,
+    guide_color: Hsla,
+    foreground: Hsla,
+    caret_color: Hsla,
+    scrollbar_color: Hsla,
+}
 
 pub(crate) struct SourceSurfaceElement {
     view: Entity<FileView>,
@@ -49,9 +67,11 @@ pub(crate) struct PreparedRow {
 pub(crate) struct SurfacePrepaint {
     surface_hitbox: Hitbox,
     lens_hitboxes: Vec<(Bounds<Pixels>, usize)>,
+    palette: PaintPalette,
     font: Font,
     font_size: Pixels,
     line_height: Pixels,
+    text_origin_x: Pixels,
     gutter_bounds: Bounds<Pixels>,
     text_bounds: Bounds<Pixels>,
     rows: Vec<PreparedRow>,
@@ -105,34 +125,76 @@ impl Element for SourceSurfaceElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let theme = cx.theme().clone();
-        let font = Font {
-            family: theme.mono_font_family.clone(),
-            fallbacks: Some(FontFallbacks::from_fonts(vec![
-                "Noto Sans CJK JP".into(),
-                "Noto Color Emoji".into(),
-            ])),
-            ..Default::default()
+        let (
+            font,
+            font_size,
+            line_height,
+            foreground,
+            muted_foreground,
+            diagnostic_colors,
+            highlight_theme,
+            selection_color,
+            search_color,
+            doc_highlight_color,
+            palette,
+        ) = {
+            let theme = cx.theme();
+            let font = Font {
+                family: theme.mono_font_family.clone(),
+                fallbacks: Some(FONT_FALLBACKS.clone()),
+                ..Default::default()
+            };
+            let font_size = theme.mono_font_size;
+            let line_height = px((f32::from(font_size) * EDITOR_LINE_HEIGHT_FACTOR)
+                .round()
+                .max(1.));
+            let foreground = theme.foreground;
+            let editor_bg = theme
+                .highlight_theme
+                .style
+                .editor_background
+                .unwrap_or(theme.background);
+            let gutter_bg = theme
+                .highlight_theme
+                .style
+                .editor_gutter_background
+                .unwrap_or(editor_bg);
+            let active_line_bg = theme.highlight_theme.style.editor_active_line;
+            let muted_foreground = theme.muted_foreground;
+            let diagnostic_colors = (
+                theme.highlight_theme.style.status.error(cx),
+                theme.highlight_theme.style.status.warning(cx),
+                theme.highlight_theme.style.status.info(cx),
+                theme.highlight_theme.style.status.hint(cx),
+            );
+            let highlight_theme = theme.highlight_theme.clone();
+            let selection_color = theme.selection;
+            let search_color = theme.selection.opacity(0.65);
+            let doc_highlight_color = theme.accent.opacity(0.45);
+            let palette = PaintPalette {
+                editor_bg,
+                gutter_bg,
+                active_line_bg,
+                guide_color: theme.border.opacity(0.6),
+                foreground,
+                caret_color: theme.caret,
+                scrollbar_color: muted_foreground.opacity(0.35),
+            };
+            (
+                font,
+                font_size,
+                line_height,
+                foreground,
+                muted_foreground,
+                diagnostic_colors,
+                highlight_theme,
+                selection_color,
+                search_color,
+                doc_highlight_color,
+                palette,
+            )
         };
-        let font_size = theme.mono_font_size;
-        let line_height = px((f32::from(font_size) * EDITOR_LINE_HEIGHT_FACTOR).round().max(1.));
-        let foreground = theme.foreground;
-        let editor_bg = theme
-            .highlight_theme
-            .style
-            .editor_background
-            .unwrap_or(theme.background);
-        let muted_foreground = theme.muted_foreground;
-        let diagnostic_colors = (
-            theme.highlight_theme.style.status.error(cx),
-            theme.highlight_theme.style.status.warning(cx),
-            theme.highlight_theme.style.status.info(cx),
-            theme.highlight_theme.style.status.hint(cx),
-        );
-        let highlight_theme = theme.highlight_theme.clone();
-        let selection_color = theme.selection;
-        let search_color = theme.selection.opacity(0.65);
-        let doc_highlight_color = theme.accent.opacity(0.45);
+        let editor_bg = palette.editor_bg;
 
         let surface_hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
@@ -204,7 +266,7 @@ impl Element for SourceSurfaceElement {
                 // Shape the cursor line now if needed so horizontal reveal is also exact on frame 1.
                 let line_start = buffer.line_start(cursor_line);
                 let line_str = buffer.line_str(cursor_line);
-                let style_epoch = view.surface.style_epoch ^ view.surface.highlighter.epoch;
+                let style_epoch = (view.surface.style_epoch, view.surface.highlighter.epoch);
                 let decorations = LineDecorations {
                     semantic_tokens: &view.surface.semantic_tokens,
                     diagnostics: &view.surface.diagnostics,
@@ -268,13 +330,15 @@ impl Element for SourceSurfaceElement {
             }
 
             // Step 3: Shape ONLY cache-missed visible lines and collect row geometry.
-            let style_epoch = view.surface.style_epoch ^ view.surface.highlighter.epoch;
+            let style_epoch = (view.surface.style_epoch, view.surface.highlighter.epoch);
             let mut shaped_count = 0usize;
             let mut cache_hits = 0usize;
             let mut annotation_checks = 0usize;
 
             let mut rows = Vec::with_capacity(visible_lines.len());
+            #[cfg(test)]
             let mut body_rows_telemetry = Vec::with_capacity(visible_lines.len());
+            #[cfg(test)]
             let mut gutter_rows_telemetry = Vec::with_capacity(visible_lines.len());
             let mut max_gutter_label_width = px(0.);
             let mut selection_quads: Vec<(Bounds<Pixels>, Hsla)> = Vec::new();
@@ -331,10 +395,10 @@ impl Element for SourceSurfaceElement {
                     current_row_y = Some(y);
                 }
 
-                let gutter_label = if is_current {
-                    (line + 1).to_string()
+                let gutter_number = if is_current {
+                    line + 1
                 } else {
-                    line.abs_diff(cursor_line).to_string()
+                    line.abs_diff(cursor_line)
                 };
                 let gutter_color = if is_current {
                     foreground
@@ -342,7 +406,7 @@ impl Element for SourceSurfaceElement {
                     muted_foreground
                 };
                 let gutter_shaped = view.surface.cache.gutter_label(
-                    &gutter_label,
+                    gutter_number,
                     is_current,
                     &font,
                     font_size,
@@ -427,8 +491,11 @@ impl Element for SourceSurfaceElement {
                     (ShapedLine::default(), None)
                 };
 
-                body_rows_telemetry.push((line, f32::from(y)));
-                gutter_rows_telemetry.push((line, gutter_label.clone(), f32::from(y)));
+                #[cfg(test)]
+                {
+                    body_rows_telemetry.push((line, f32::from(y)));
+                    gutter_rows_telemetry.push((line, gutter_number.to_string(), f32::from(y)));
+                }
 
                 rows.push(PreparedRow {
                     y,
@@ -592,8 +659,11 @@ impl Element for SourceSurfaceElement {
 
             // Record telemetry for tests / diagnostics.
             view.surface.metrics.visible_lines = visible_lines;
-            view.surface.metrics.body_rows = body_rows_telemetry;
-            view.surface.metrics.gutter_rows = gutter_rows_telemetry;
+            #[cfg(test)]
+            {
+                view.surface.metrics.body_rows = body_rows_telemetry;
+                view.surface.metrics.gutter_rows = gutter_rows_telemetry;
+            }
             view.surface.metrics.gutter_bounds = gutter_bounds;
             view.surface.metrics.gutter_clip = gutter_bounds;
             view.surface.metrics.text_bounds = text_bounds;
@@ -607,9 +677,11 @@ impl Element for SourceSurfaceElement {
             SurfacePrepaint {
                 surface_hitbox,
                 lens_hitboxes,
+                palette,
                 font,
                 font_size,
                 line_height,
+                text_origin_x,
                 gutter_bounds,
                 text_bounds,
                 rows,
@@ -640,27 +712,17 @@ impl Element for SourceSurfaceElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let theme = cx.theme().clone();
-        let editor_bg = theme
-            .highlight_theme
-            .style
-            .editor_background
-            .unwrap_or(theme.background);
-        let gutter_bg = theme
-            .highlight_theme
-            .style
-            .editor_gutter_background
-            .unwrap_or(editor_bg);
-        let active_line_bg = theme.highlight_theme.style.editor_active_line;
-        let guide_color = theme.border.opacity(0.6);
-        let fg = theme.foreground;
-        let caret_color = theme.caret;
-        let scrollbar_color = theme.muted_foreground.opacity(0.35);
+        let PaintPalette {
+            editor_bg,
+            gutter_bg,
+            active_line_bg,
+            guide_color,
+            foreground: fg,
+            caret_color,
+            scrollbar_color,
+        } = prepaint.palette;
 
-        let (focus, scroll_x) = {
-            let view = self.view.read(cx);
-            (view.focus.clone(), view.surface.scroll.x)
-        };
+        let focus = self.view.read(cx).focus.clone();
 
         window.handle_input(
             &focus,
@@ -672,7 +734,7 @@ impl Element for SourceSurfaceElement {
         window.paint_quad(fill(bounds, editor_bg));
 
         // 1. Paint text area with strict content mask clipping.
-        let text_origin_x = prepaint.text_bounds.left() + TEXT_PADDING_LEFT + scroll_x;
+        let text_origin_x = prepaint.text_origin_x;
         window.with_content_mask(
             Some(ContentMask {
                 bounds: prepaint.text_bounds,

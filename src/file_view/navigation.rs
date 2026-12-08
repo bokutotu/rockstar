@@ -200,22 +200,26 @@ impl FileView {
     }
     pub(super) fn restore_view(
         &mut self,
-        before: &str,
+        change: &file_buffer::TextChange,
         at: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (text, line_count, version) = {
+        let (line_count, version) = {
             let buf = self.buffer.read(cx);
-            (buf.text.clone(), buf.line_count(), buf.version)
+            self.vim.cursor = normal_cursor(&buf.text, at);
+            (buf.line_count(), buf.version)
         };
         self.last_buffer_version = version;
         let id = self.buffer.entity_id();
         self.jumps
-            .update(cx, |jumps, _| jumps.remap(id, before, &text));
-        self.vim.cursor = normal_cursor(&text, at);
+            .update(cx, |jumps, _| jumps.remap_with_change(id, change));
+        self.surface.cache.on_text_change(change);
         self.surface.rebuild_projection(line_count);
-        self.remap_folds(before, &text, cx);
+        if !self.folds.is_empty() {
+            let text = self.buffer.read(cx).text.clone();
+            self.remap_folds_with_change(change, &text, cx);
+        }
         self.reveal_folds(self.vim.cursor, false, cx);
         self.schedule_highlight(window, cx);
         self.select_and_notify_lsp(window, cx);
@@ -229,12 +233,11 @@ impl FileView {
     ) {
         self.insert = None;
         self.change = None;
-        let before = self.buffer.read(cx).text.clone();
-        if let Some(at) = self
+        if let Some((at, change)) = self
             .buffer
             .update(cx, |buffer, cx| buffer.undo_time(newer, count, cx))
         {
-            self.restore_view(&before, at, window, cx);
+            self.restore_view(&change, at, window, cx);
         } else {
             self.command_error = Some("No older/newer text state".into());
         }

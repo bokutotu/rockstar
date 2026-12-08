@@ -22,6 +22,7 @@ pub(crate) struct DocumentSnapshot {
     pub language_id: &'static str,
     pub version: i32,
     pub text: Arc<str>,
+    pub line_starts: Arc<[usize]>,
 }
 #[derive(Clone)]
 pub(crate) struct Versioned<T> {
@@ -133,6 +134,7 @@ impl DocumentBinding {
             language_id: self.language_id,
             version: buffer.version,
             text: Arc::from(buffer.text.as_str()),
+            line_starts: buffer.line_starts_arc(),
         })
     }
     pub fn is_current(&self, snap: &DocumentSnapshot, cx: &App) -> bool {
@@ -158,8 +160,13 @@ impl DocumentBinding {
                 .or_else(|| sync["change"].as_u64())
                 .unwrap_or(0);
             if kind != 0 {
-                let change =
-                    language::change(&before.text, &now.text, self.session.encoding(), kind == 2)?;
+                let change = language::change_with_starts(
+                    &before.text,
+                    &before.line_starts,
+                    &now.text,
+                    self.session.encoding(),
+                    kind == 2,
+                )?;
                 self.session.notify("textDocument/didChange",json!({"textDocument":{"uri":now.uri,"version":now.version},"contentChanges":[change]}))?;
             }
             self.analysis = DocumentAnalysis::default();
@@ -263,20 +270,28 @@ impl DocumentBinding {
                     && session.capabilities()["codeLensProvider"]["resolveProvider"] == true
                     && let Some(lenses) = value.as_array_mut()
                 {
-                    for lens in lenses {
-                        if lens.get("command").is_none_or(Value::is_null) {
-                            let current = this
-                                .read_with(cx, |this, cx| this.is_current(&snap, cx))
-                                .unwrap_or(false);
-                            if !current {
-                                return;
-                            }
-                            if let Ok(resolved) = session
-                                .request("codeLens/resolve", lens.clone())
-                                .recv()
-                                .await
-                            {
-                                *lens = resolved;
+                    let unresolved: Vec<usize> = lenses
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, lens)| {
+                            lens.get("command").is_none_or(Value::is_null).then_some(idx)
+                        })
+                        .collect();
+                    // Resolve lenses in bounded parallel batches instead of serially.
+                    for chunk in unresolved.chunks(8) {
+                        let current = this
+                            .read_with(cx, |this, cx| this.is_current(&snap, cx))
+                            .unwrap_or(false);
+                        if !current {
+                            return;
+                        }
+                        let responses: Vec<_> = chunk
+                            .iter()
+                            .map(|&idx| (idx, session.request("codeLens/resolve", lenses[idx].clone())))
+                            .collect();
+                        for (idx, resp) in responses {
+                            if let Ok(resolved) = resp.recv().await {
+                                lenses[idx] = resolved;
                             }
                         }
                     }

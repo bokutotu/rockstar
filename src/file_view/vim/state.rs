@@ -138,14 +138,6 @@ impl BufferLocation {
         let line = line_at(text, self.line);
         boundary(text, (line + self.column).min(end(text, line)))
     }
-    pub fn remap(&mut self, buffer: EntityId, old: &str, new: &str) {
-        if self.buffer != buffer {
-            return;
-        }
-        let at = crate::file_buffer::map_position(old, new, self.offset(old));
-        self.line = row(new, at);
-        self.column = at - start(new, at);
-    }
     pub fn remap_with_change(
         &mut self,
         buffer: EntityId,
@@ -233,14 +225,18 @@ impl JumpList {
         self.index = index;
         self.entries.get(index).cloned()
     }
-    pub fn remap(&mut self, buffer: EntityId, old: &str, new: &str) {
+    pub fn remap_with_change(
+        &mut self,
+        buffer: EntityId,
+        change: &crate::file_buffer::TextChange,
+    ) {
         for location in self
             .entries
             .iter_mut()
             .chain(self.previous.iter_mut())
             .chain(self.tags.iter_mut())
         {
-            location.remap(buffer, old, new);
+            location.remap_with_change(buffer, change);
         }
     }
 }

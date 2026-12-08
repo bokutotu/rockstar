@@ -119,3 +119,36 @@ fn global_mark_remap_cached_search_and_fuzzy_finder_work(cx: &mut TestAppContext
         "N should jump back to first match, got {first:?}"
     );
 }
+
+#[gpui_kit::test]
+fn delta_undo_tree_branches_time_travel_and_clean_state_work(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("task4-undo");
+    ws.write("doc.txt", "base\nsecond\n");
+    let window = common::open_app(&ws.dir, HeadlessHooks::default(), cx);
+
+    common::input(window, "\\ff", cx);
+    common::press(window, "enter", cx);
+
+    // Branch 1: joined insert `one`, then undo back to clean Saved state.
+    common::input(window, "A", cx);
+    common::input(window, " one", cx);
+    common::press(window, "escape", cx);
+    common::input(window, "u", cx);
+    assert!(
+        file_status(window, cx).contains("Saved"),
+        "undoing back to saved node should restore Saved status"
+    );
+
+    // Branch 2: create alternate branch `two`, then time-travel `g-` to reach branch 1.
+    common::input(window, "A", cx);
+    common::input(window, " two", cx);
+    common::press(window, "escape", cx);
+    common::input(window, "g-", cx);
+    common::run_command(window, "w", cx);
+    assert_eq!(ws.read("doc.txt"), "base one\nsecond\n");
+
+    // `g+` returns to branch 2.
+    common::input(window, "g+", cx);
+    common::run_command(window, "w", cx);
+    assert_eq!(ws.read("doc.txt"), "base two\nsecond\n");
+}

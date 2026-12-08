@@ -30,11 +30,14 @@ pub(crate) struct ShapedLensRow {
 
 pub(crate) struct CachedLine {
     pub text_version: i32,
-    pub style_epoch: u64,
+    pub style_epoch: (u64, u64),
     pub line_start: usize,
     pub line_len: usize,
+    pub display_text: SharedString,
+    pub runs: Vec<TextRun>,
     pub map: LineDisplayMap,
     pub shaped: ShapedLine,
+    pub lens_key: Vec<(SharedString, usize)>,
     pub lens: Option<ShapedLensRow>,
     pub indent_cols: usize,
     last_used_frame: u64,
@@ -55,7 +58,7 @@ impl CachedLine {
 #[derive(Default)]
 pub(crate) struct LineCache {
     entries: HashMap<usize, CachedLine>,
-    gutter_labels: HashMap<(String, bool), ShapedLine>,
+    gutter_labels: HashMap<(usize, bool), ShapedLine>,
     font_key: Option<CacheFontKey>,
     frame: u64,
     pub(crate) max_seen_width: Pixels,
@@ -63,6 +66,40 @@ pub(crate) struct LineCache {
 }
 
 impl LineCache {
+    /// Rekey cached lines across an edit so untouched lines keep their
+    /// `ShapedLine`s when lines are inserted or deleted above them.
+    pub(crate) fn on_text_change(&mut self, change: &crate::file_buffer::TextChange) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let first_line = change
+            .old_line_starts
+            .partition_point(|&s| s <= change.first)
+            .saturating_sub(1);
+        let old_last_line = change
+            .old_line_starts
+            .partition_point(|&s| s <= change.old_end)
+            .saturating_sub(1);
+        let old_count = change.old_line_starts.len();
+        let new_count = change.new_line_starts.len();
+        if old_count == new_count {
+            for line in first_line..=old_last_line {
+                self.entries.remove(&line);
+            }
+            return;
+        }
+        let delta = new_count as isize - old_count as isize;
+        let old_entries = std::mem::take(&mut self.entries);
+        self.entries.reserve(old_entries.len());
+        for (line, entry) in old_entries {
+            if line < first_line {
+                self.entries.insert(line, entry);
+            } else if line > old_last_line {
+                let shifted = (line as isize + delta) as usize;
+                self.entries.insert(shifted, entry);
+            }
+        }
+    }
     pub(crate) fn begin_frame(
         &mut self,
         font: &Font,
@@ -114,7 +151,7 @@ impl LineCache {
         line_str: &str,
         line_start: usize,
         text_version: i32,
-        style_epoch: u64,
+        style_epoch: (u64, u64),
         tab_size: usize,
         highlighter: &SourceHighlighter,
         decorations: &LineDecorations<'_>,
@@ -140,6 +177,7 @@ impl LineCache {
         let built = build_line_runs(
             line_str,
             line_start,
+            text_version,
             tab_size,
             highlighter,
             decorations,
@@ -149,8 +187,39 @@ impl LineCache {
             muted_foreground,
             diagnostic_colors,
         );
+
+        let mut annotation_checks = built.annotation_checks;
+        let lens_idx = code_lenses.partition_point(|l| l.line < line);
+        let mut lens_key: Vec<(SharedString, usize)> = Vec::new();
+        for item in &code_lenses[lens_idx..] {
+            annotation_checks += 1;
+            if item.line != line {
+                break;
+            }
+            lens_key.push((item.label.clone(), item.action));
+        }
+
+        // Reuse the existing ShapedLine whenever the line-local display text
+        // and runs are identical (e.g. after editing another line or a syntax
+        // reparse that did not change this line's highlights).
+        if let Some(entry) = self.entries.get_mut(&line)
+            && entry.display_text == built.display_text
+            && entry.runs == built.runs
+            && entry.lens_key == lens_key
+        {
+            entry.text_version = text_version;
+            entry.style_epoch = style_epoch;
+            entry.line_start = line_start;
+            entry.line_len = line_str.len();
+            entry.map = built.map;
+            entry.indent_cols = compute_indent_cols(line_str, tab_size);
+            entry.last_used_frame = self.frame;
+            self.max_seen_width = self.max_seen_width.max(entry.shaped.width);
+            return (true, annotation_checks);
+        }
+
         let shaped = window.text_system().shape_line(
-            built.display_text,
+            built.display_text.clone(),
             font_size,
             &built.runs,
             None,
@@ -158,51 +227,21 @@ impl LineCache {
         let width = shaped.width;
         self.max_seen_width = self.max_seen_width.max(width);
 
-        // Build optional CodeLens row via binary search.
-        let mut annotation_checks = built.annotation_checks;
-        let lens_idx = code_lenses.partition_point(|l| l.line < line);
-        let lens = if code_lenses.get(lens_idx).is_some_and(|l| l.line == line) {
-            let mut text = String::new();
-            let mut actions = Vec::new();
-            let mut x = px(0.);
+        // Shape the whole CodeLens row once and derive clickable x-ranges via x_for_index.
+        let lens = if lens_key.is_empty() {
+            None
+        } else {
             let lens_size = font_size * 0.85;
             let sep = "  ·  ";
-            let sep_run = TextRun {
-                len: sep.len(),
-                font: font.clone(),
-                color: muted_foreground,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let sep_width = window
-                .text_system()
-                .shape_line(SharedString::from(sep), lens_size, &[sep_run], None)
-                .width;
-            for item in &code_lenses[lens_idx..] {
-                annotation_checks += 1;
-                if item.line != line {
-                    break;
-                }
+            let mut text = String::new();
+            let mut byte_ranges: Vec<(Range<usize>, usize)> = Vec::with_capacity(lens_key.len());
+            for (label, action) in &lens_key {
                 if !text.is_empty() {
                     text.push_str(sep);
-                    x += sep_width;
                 }
-                let run = TextRun {
-                    len: item.label.len(),
-                    font: font.clone(),
-                    color: muted_foreground,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let piece_width = window
-                    .text_system()
-                    .shape_line(item.label.clone(), lens_size, &[run], None)
-                    .width;
-                actions.push((x..x + piece_width, item.action));
-                text.push_str(item.label.as_ref());
-                x += piece_width;
+                let start = text.len();
+                text.push_str(label.as_ref());
+                byte_ranges.push((start..text.len(), *action));
             }
             if text.is_empty() {
                 None
@@ -215,16 +254,26 @@ impl LineCache {
                     underline: None,
                     strikethrough: None,
                 };
-                let shaped = window.text_system().shape_line(
+                let lens_shaped = window.text_system().shape_line(
                     SharedString::from(text),
                     lens_size,
                     &[run],
                     None,
                 );
-                Some(ShapedLensRow { shaped, actions })
+                let actions = byte_ranges
+                    .into_iter()
+                    .map(|(r, action)| {
+                        (
+                            lens_shaped.x_for_index(r.start)..lens_shaped.x_for_index(r.end),
+                            action,
+                        )
+                    })
+                    .collect();
+                Some(ShapedLensRow {
+                    shaped: lens_shaped,
+                    actions,
+                })
             }
-        } else {
-            None
         };
 
         let indent_cols = compute_indent_cols(line_str, tab_size);
@@ -236,8 +285,11 @@ impl LineCache {
                 style_epoch,
                 line_start,
                 line_len: line_str.len(),
+                display_text: built.display_text,
+                runs: built.runs,
                 map: built.map,
                 shaped,
+                lens_key,
                 lens,
                 indent_cols,
                 last_used_frame: self.frame,
@@ -249,20 +301,21 @@ impl LineCache {
 
     pub(crate) fn gutter_label(
         &mut self,
-        label: &str,
+        number: usize,
         active: bool,
         font: &Font,
         font_size: Pixels,
         color: Hsla,
         window: &mut Window,
     ) -> ShapedLine {
-        let key = (label.to_owned(), active);
+        let key = (number, active);
         if let Some(shaped) = self.gutter_labels.get(&key) {
             return shaped.clone();
         }
         if self.gutter_labels.len() >= MAX_CACHED_GUTTER_LABELS {
             self.gutter_labels.clear();
         }
+        let label = number.to_string();
         let run = TextRun {
             len: label.len(),
             font: font.clone(),
@@ -272,7 +325,7 @@ impl LineCache {
             strikethrough: None,
         };
         let shaped = window.text_system().shape_line(
-            SharedString::from(label.to_owned()),
+            SharedString::from(label),
             font_size,
             &[run],
             None,

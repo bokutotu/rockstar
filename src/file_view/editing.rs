@@ -67,9 +67,12 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let old = self.buffer.read(cx).text.clone();
-        let Some(text) = transaction.apply(&old) else {
-            return;
+        let text = {
+            let old = &self.buffer.read(cx).text;
+            let Some(text) = transaction.apply(old) else {
+                return;
+            };
+            text
         };
         self.vim.cursor = if self.vim.mode.is_insert() {
             boundary(&text, transaction.cursor_after)
@@ -84,16 +87,9 @@ impl FileView {
             .macros
             .running
             .then_some(self.shared.read(cx).macros.generation);
-        if old != text {
-            self.change_dirty = true;
-            self.change_index = None;
-            let buffer = self.buffer.entity_id();
-            self.jumps
-                .update(cx, |jumps, _| jumps.remap(buffer, &old, &text));
-        }
-        self.buffer.update(cx, |buffer, cx| {
+        let change = self.buffer.update(cx, |buffer, cx| {
             buffer.edit(
-                text.clone(),
+                text,
                 transaction.cursor_before,
                 transaction.cursor_after,
                 id,
@@ -108,7 +104,18 @@ impl FileView {
         };
         self.last_buffer_version = version;
         self.surface.rebuild_projection(line_count);
-        self.remap_folds(&old, &text, cx);
+        if let Some(change) = &change {
+            self.change_dirty = true;
+            self.change_index = None;
+            let buffer = self.buffer.entity_id();
+            self.jumps
+                .update(cx, |jumps, _| jumps.remap_with_change(buffer, change));
+            self.surface.cache.on_text_change(change);
+            if !self.folds.is_empty() {
+                let new_text = self.buffer.read(cx).text.clone();
+                self.remap_folds_with_change(change, &new_text, cx);
+            }
+        }
         self.vim.column = None;
         self.schedule_highlight(window, cx);
         self.select_and_notify_lsp(window, cx);
