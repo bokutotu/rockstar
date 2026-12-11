@@ -13,6 +13,14 @@ use super::highlight::{
 const MAX_CACHED_LINES: usize = 512;
 const MAX_CACHED_GUTTER_LABELS: usize = 512;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GutterTone {
+    Muted,
+    Active,
+    Branch,
+    Uncommitted,
+}
+
 #[derive(Clone, PartialEq)]
 struct CacheFontKey {
     font: Font,
@@ -21,6 +29,7 @@ struct CacheFontKey {
     foreground: Hsla,
     muted_foreground: Hsla,
     diagnostic_colors: (Hsla, Hsla, Hsla, Hsla),
+    gutter_change_colors: (Hsla, Hsla),
 }
 
 pub(crate) struct ShapedLensRow {
@@ -58,7 +67,7 @@ impl CachedLine {
 #[derive(Default)]
 pub(crate) struct LineCache {
     entries: HashMap<usize, CachedLine>,
-    gutter_labels: HashMap<(usize, bool), ShapedLine>,
+    gutter_labels: HashMap<(usize, GutterTone), ShapedLine>,
     font_key: Option<CacheFontKey>,
     frame: u64,
     pub(crate) max_seen_width: Pixels,
@@ -100,6 +109,7 @@ impl LineCache {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_frame(
         &mut self,
         font: &Font,
@@ -108,6 +118,7 @@ impl LineCache {
         foreground: Hsla,
         muted_foreground: Hsla,
         diagnostic_colors: (Hsla, Hsla, Hsla, Hsla),
+        gutter_change_colors: (Hsla, Hsla),
         window: &mut Window,
     ) {
         self.frame += 1;
@@ -118,6 +129,7 @@ impl LineCache {
             foreground,
             muted_foreground,
             diagnostic_colors,
+            gutter_change_colors,
         };
         if self.font_key.as_ref() != Some(&key) {
             self.entries.clear();
@@ -302,13 +314,13 @@ impl LineCache {
     pub(crate) fn gutter_label(
         &mut self,
         number: usize,
-        active: bool,
+        tone: GutterTone,
         font: &Font,
         font_size: Pixels,
         color: Hsla,
         window: &mut Window,
     ) -> ShapedLine {
-        let key = (number, active);
+        let key = (number, tone);
         if let Some(shaped) = self.gutter_labels.get(&key) {
             return shaped.clone();
         }

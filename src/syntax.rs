@@ -16,11 +16,15 @@ pub(crate) fn init() -> Result<()> {
     }
 }
 
-fn init_once() -> Result<()> {
-    // Keep the original bundled queries when init is called more than once.
+fn configs() -> &'static [GrammarConfig] {
+    // Keep the original bundled queries when accessed more than once.
     static CONFIGS: LazyLock<Vec<GrammarConfig>> = LazyLock::new(grammar_configs);
+    &CONFIGS
+}
+
+fn init_once() -> Result<()> {
     let registry = LanguageRegistry::singleton();
-    for config in CONFIGS.iter() {
+    for config in configs() {
         let grammar = config.language.as_ref().context("Missing syntax grammar")?;
         let mut parser = tree_sitter::Parser::new();
         parser
@@ -31,18 +35,8 @@ fn init_once() -> Result<()> {
             "Missing {} highlight query",
             config.name
         );
-        // Compile the same combined query as SyntaxHighlighter. Validate every
-        // definition before registering any, rather than falling back to text.
-        tree_sitter::Query::new(
-            grammar,
-            &format!(
-                "{}\n{}\n{}",
-                config.injections, config.locals, config.highlights
-            ),
-        )
-        .with_context(|| format!("Invalid {} syntax query", config.name))?;
     }
-    for config in CONFIGS.iter() {
+    for config in configs() {
         registry.register(&config.name, config);
     }
     // These also apply to Markdown code-fence labels and language injections.
@@ -253,5 +247,26 @@ pub(crate) fn language_settings(path: &Path) -> (&'static str, usize) {
         "proto" => ("proto", 4),
         "diff" | "patch" => ("diff", 4),
         _ => ("plain", 4),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registered_syntax_queries_compile() {
+        init().expect("syntax::init succeeds");
+        for config in configs() {
+            let grammar = config.language.as_ref().expect("grammar present");
+            let mut source = String::with_capacity(
+                config.injections.len() + config.locals.len() + config.highlights.len(),
+            );
+            source.push_str(&config.injections);
+            source.push_str(&config.locals);
+            source.push_str(&config.highlights);
+            tree_sitter::Query::new(grammar, &source)
+                .unwrap_or_else(|err| panic!("Invalid {} syntax query: {err}", config.name));
+        }
     }
 }

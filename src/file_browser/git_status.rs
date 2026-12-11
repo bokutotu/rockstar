@@ -89,110 +89,15 @@ fn status_paths(data: &[u8]) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn watch_refs(directory: PathBuf, targets: &mut HashSet<PathBuf>) {
-    if !targets.insert(directory.clone()) {
-        return;
-    }
-    if let Ok(entries) = std::fs::read_dir(directory) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                watch_refs(entry.path(), targets);
-            }
-        }
-    }
-}
-
-const DEFAULT_BASE_REFS: &[&str] = &[
-    "refs/remotes/origin/HEAD",
-    "refs/remotes/upstream/HEAD",
-    "refs/heads/main",
-    "refs/heads/master",
-    "refs/heads/trunk",
-    "refs/remotes/origin/main",
-    "refs/remotes/origin/master",
-];
-
-fn default_base_candidates(repository: &Path) -> Vec<(String, String)> {
-    let Ok(data) = checked(
-        repository,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(symref)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
-            "refs/remotes/origin/HEAD",
-            "refs/remotes/upstream/HEAD",
-            "refs/heads/main",
-            "refs/heads/master",
-            "refs/heads/trunk",
-            "refs/remotes/origin/main",
-            "refs/remotes/origin/master",
-        ],
-    ) else {
-        return Vec::new();
-    };
-    let mut found: HashMap<&str, (&str, &str)> = HashMap::new();
-    for line in data.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(line) = std::str::from_utf8(line) else {
-            continue;
-        };
-        let mut fields = line.split('\0');
-        let (Some(refname), Some(symref), Some(obj_type), Some(obj_oid), Some(peeled_type), Some(peeled_oid)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            continue;
-        };
-        let commit_oid = if obj_type == "commit" && !obj_oid.is_empty() {
-            obj_oid
-        } else if peeled_type == "commit" && !peeled_oid.is_empty() {
-            peeled_oid
-        } else {
-            continue;
-        };
-        found.insert(refname, (symref, commit_oid));
-    }
-    let mut candidates = Vec::new();
-    for &refname in DEFAULT_BASE_REFS {
-        let Some(&(symref, oid)) = found.get(refname) else {
-            continue;
-        };
-        let is_remote_head = matches!(
-            refname,
-            "refs/remotes/origin/HEAD" | "refs/remotes/upstream/HEAD"
-        );
-        if is_remote_head && symref.is_empty() {
-            continue;
-        }
-        let display_ref = if !symref.is_empty() { symref } else { refname };
-        candidates.push((display_ref.to_owned(), oid.to_owned()));
-    }
-    candidates
-}
-
-fn display_base_name(reference: &str) -> String {
-    reference
-        .strip_prefix("refs/heads/")
-        .or_else(|| reference.strip_prefix("refs/remotes/"))
-        .unwrap_or(reference)
-        .to_owned()
-}
-
 pub(super) fn load(root: &Path) -> Result<GitStatus> {
     let Some(repo) = git_cmd::resolve_repo_paths(root, true)? else {
         return Ok(GitStatus::default());
     };
+    let mut status = GitStatus {
+        watch_directories: git_cmd::collect_git_watch_dirs(&repo),
+        ..Default::default()
+    };
     let repository = repo.worktree;
-    let mut status = GitStatus::default();
-    for dir in [repo.git_dir, repo.common_dir] {
-        status.watch_directories.insert(dir.clone());
-        watch_refs(dir.join("refs"), &mut status.watch_directories);
-    }
     let data = checked(
         &repository,
         &[
@@ -209,49 +114,31 @@ pub(super) fn load(root: &Path) -> Result<GitStatus> {
     if !repo.has_head {
         return Ok(status); // A new repository still has staged/untracked decorations.
     }
-    let configured = git_cmd::optional(&repository, &["config", "--get", "rockstar.baseBranch"]);
-    let candidates: Vec<(String, String)> = if let Some(base) = configured.as_ref() {
-        git_cmd::optional(
-            &repository,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{base}^{{commit}}"),
-            ],
-        )
-        .into_iter()
-        .map(|oid| (base.clone(), oid))
-        .collect()
-    } else {
-        default_base_candidates(&repository)
-    };
-    for (base, oid) in candidates {
-        let Some(merge_base) = git_cmd::optional(&repository, &["merge-base", "HEAD", &oid]) else {
-            continue;
-        };
-        let data = checked(
-            &repository,
-            &[
-                "diff",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-                &merge_base,
-                "HEAD",
-                "--",
-            ],
-        )?;
-        for path in nul_paths(&data) {
-            status.mark(root, &repository, path, true);
+    match git_cmd::resolve_base_branch(&repository) {
+        git_cmd::BaseBranchResolution::Resolved(base) => {
+            let data = checked(
+                &repository,
+                &[
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    &base.merge_base,
+                    "HEAD",
+                    "--",
+                ],
+            )?;
+            for path in nul_paths(&data) {
+                status.mark(root, &repository, path, true);
+            }
+            status.base = Some(base.name);
         }
-        status.base = Some(display_base_name(&base));
-        return Ok(status);
-    }
-    if let Some(base) = configured {
-        status.error = Some(format!("Cannot resolve base branch: {base}"));
+        git_cmd::BaseBranchResolution::UnresolvedConfigured(base) => {
+            status.error = Some(format!("Cannot resolve base branch: {base}"));
+        }
+        git_cmd::BaseBranchResolution::None => {}
     }
     Ok(status)
 }

@@ -222,6 +222,7 @@ impl FileView {
         }
         self.reveal_folds(self.vim.cursor, false, cx);
         self.schedule_highlight(window, cx);
+        self.update_git_gutter(window, cx);
         self.select_and_notify_lsp(window, cx);
     }
     pub(super) fn undo_time(

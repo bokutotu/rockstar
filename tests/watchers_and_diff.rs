@@ -3,7 +3,8 @@ mod common;
 use std::{fs, path::Path, process::Command, time::Duration};
 
 use gpui_kit::{
-    AppContext as _, Role, TestAppContext,
+    AppContext as _, Background, Role, TestAppContext,
+    component::ActiveTheme as _,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use rockstar::HeadlessHooks;
@@ -101,4 +102,196 @@ fn activation_reload_hidden_tree_selection_and_diff_stage_unstage_work(cx: &mut 
         );
     })
     .unwrap();
+}
+
+fn git_fast(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .args(args)
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+/// Observe rendered gutter change bars strictly from painted quads inside `fileview`,
+/// deriving row geometry from the line-1 cursor block (no internal metrics or hardcoded constants).
+fn gutter_change_bars(
+    window: gpui_kit::AnyWindowHandle,
+    line_count: usize,
+    cx: &mut TestAppContext,
+) -> Vec<(bool, bool)> {
+    cx.update_window(window, |_, window, cx| {
+        let fg_color = cx.theme().foreground;
+        let fg_fill = Background::from(fg_color);
+        let branch_fill = Background::from(cx.theme().info);
+        let uncommitted_fill = Background::from(cx.theme().warning);
+        let fv = window.find("fileview").bounds();
+        let left = f32::from(fv.origin.x);
+        let right = left + f32::from(fv.size.width);
+        let top = f32::from(fv.origin.y);
+        let bottom = top + f32::from(fv.size.height);
+        let scale = window.scale_factor();
+
+        window.draw(cx).clear(cx);
+        let quads = window.painted_quads();
+
+        let (row0_y, line_height) = quads
+            .iter()
+            .filter_map(|q| {
+                let x = q.bounds.origin.x.0 / scale;
+                let y = q.bounds.origin.y.0 / scale;
+                let w = q.bounds.size.width.0 / scale;
+                let h = q.bounds.size.height.0 / scale;
+                let is_cursor = q.background == fg_fill
+                    || (q.border_color == fg_color && q.border_widths.top.0 > 0.);
+                (is_cursor
+                    && x >= left
+                    && x < right
+                    && y >= top
+                    && y < bottom
+                    && w > 2.
+                    && w < 40.
+                    && h > 4.
+                    && h < 60.)
+                    .then_some((y, h))
+            })
+            .next()
+            .expect("expected block cursor quad on line 1");
+
+        let mut rows = vec![(false, false); line_count];
+        let mut spans: Vec<(Option<(f32, f32)>, Option<(f32, f32)>)> = vec![(None, None); line_count];
+
+        for q in &quads {
+            let x = q.bounds.origin.x.0 / scale;
+            let y = q.bounds.origin.y.0 / scale;
+            let w = q.bounds.size.width.0 / scale;
+            let h = q.bounds.size.height.0 / scale;
+            if x < left
+                || x >= right
+                || y < top
+                || y >= bottom
+                || w >= h
+                || (h - line_height).abs() > 1.0
+            {
+                continue;
+            }
+            let is_branch = q.background == branch_fill;
+            let is_uncommitted = q.background == uncommitted_fill;
+            if !is_branch && !is_uncommitted {
+                continue;
+            }
+            let line = ((y - row0_y) / line_height).round() as isize;
+            if line >= 0 && (line as usize) < line_count {
+                let idx = line as usize;
+                if is_branch {
+                    rows[idx].0 = true;
+                    spans[idx].0 = Some((x, x + w));
+                }
+                if is_uncommitted {
+                    rows[idx].1 = true;
+                    spans[idx].1 = Some((x, x + w));
+                }
+            }
+        }
+
+        for (idx, (branch, uncommitted)) in spans.into_iter().enumerate() {
+            if let (Some((_, b_right)), Some((w_left, _))) = (branch, uncommitted) {
+                assert!(
+                    b_right <= w_left + 0.01,
+                    "line {idx}: expected non-overlapping side-by-side double bars (branch right={b_right}, uncommitted left={w_left})"
+                );
+            }
+        }
+        rows
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn file_view_gutter_shows_branch_uncommitted_and_double_changes(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("file-git-gutter");
+    git_fast(&ws.dir, &["init", "-q", "-b", "main"]);
+    ws.write("a.txt", "keep\nbranch_only\nbranch_and_wip\nwip_only\n");
+    git_fast(&ws.dir, &["add", "a.txt"]);
+    git_fast(&ws.dir, &["commit", "-q", "-m", "base"]);
+
+    git_fast(&ws.dir, &["checkout", "-q", "-b", "feature"]);
+    ws.write(
+        "a.txt",
+        "keep\nbranch_edited\nbranch_and_wip_committed\nwip_only\n",
+    );
+    git_fast(&ws.dir, &["commit", "-q", "-am", "branch change"]);
+
+    // Advance `main` on `keep` after branching so `main != merge-base`:
+    // comparing against `main` HEAD instead of `merge-base` would falsely color line 1.
+    git_fast(&ws.dir, &["checkout", "-q", "main"]);
+    ws.write(
+        "a.txt",
+        "keep_on_main\nbranch_only\nbranch_and_wip\nwip_only\n",
+    );
+    git_fast(&ws.dir, &["commit", "-q", "-am", "advance main"]);
+    git_fast(&ws.dir, &["checkout", "-q", "feature"]);
+
+    let window = common::open_app_fast(&ws.dir, HeadlessHooks::default(), cx);
+    common::type_keys(window, "\\ff", cx);
+    common::sync_frame(window, cx);
+    common::tap_key(window, "enter", cx);
+    common::sync_frame(window, cx);
+
+    // 1. Initial open: only committed branch changes are colored (`keep` stays uncolored).
+    assert_eq!(
+        gutter_change_bars(window, 4, cx),
+        vec![(false, false), (true, false), (true, false), (false, false)]
+    );
+
+    // 2. Live edit committed line 3 (double bar) and untouched line 4 (uncommitted only).
+    common::type_keys(window, "3Gx4Gxgg", cx);
+    assert_eq!(
+        gutter_change_bars(window, 4, cx),
+        vec![
+            (false, false),
+            (true, false),
+            (true, true),
+            (false, true),
+        ]
+    );
+
+    // 3. Insert a line above: new line is uncommitted-only, committed/double bars shift down.
+    common::type_keys(window, "O", cx);
+    common::tap_key(window, "escape", cx);
+    assert_eq!(
+        gutter_change_bars(window, 5, cx),
+        vec![
+            (false, true),
+            (false, false),
+            (true, false),
+            (true, true),
+            (false, true),
+        ]
+    );
+
+    // 4. Save, commit externally, and reactivate window: uncommitted markers clear to branch-only.
+    common::type_keys(window, ":", cx);
+    common::sync_frame(window, cx);
+    common::type_keys(window, "w", cx);
+    common::tap_key(window, "enter", cx);
+    common::sync_frame(window, cx);
+    git_fast(&ws.dir, &["commit", "-q", "-am", "commit wip"]);
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    common::sync_frame(window, cx);
+    assert_eq!(
+        gutter_change_bars(window, 5, cx),
+        vec![
+            (true, false),
+            (false, false),
+            (true, false),
+            (true, false),
+            (true, false),
+        ]
+    );
 }

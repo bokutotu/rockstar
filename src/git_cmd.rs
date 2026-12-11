@@ -1,6 +1,7 @@
 //! Shared non-interactive Git subprocess construction and repository discovery.
 use anyhow::{Context as _, Result, ensure};
 use std::{
+    collections::{HashMap, HashSet},
     ffi::OsString,
     os::unix::ffi::OsStringExt as _,
     path::{Path, PathBuf},
@@ -12,6 +13,18 @@ pub(crate) struct RepoPaths {
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
     pub has_head: bool,
+    pub head_oid: Option<String>,
+}
+
+pub(crate) struct BaseBranch {
+    pub name: String,
+    pub merge_base: String,
+}
+
+pub(crate) enum BaseBranchResolution {
+    Resolved(BaseBranch),
+    UnresolvedConfigured(String),
+    None,
 }
 
 pub(crate) fn git(root: &Path) -> Command {
@@ -94,11 +107,16 @@ pub(crate) fn resolve_repo_paths(directory: &Path, check_head: bool) -> Result<O
     let lines: Vec<&[u8]> = trimmed.split(|&b| b == b'\n').collect();
     if check_head {
         if output.status.success() && lines.len() == 4 {
+            let head_oid = std::str::from_utf8(lines[3])
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             return Ok(Some(RepoPaths {
                 worktree: bytes_to_path(lines[0]),
                 git_dir: bytes_to_path(lines[1]),
                 common_dir: bytes_to_path(lines[2]),
                 has_head: true,
+                head_oid,
             }));
         }
         // Unborn HEAD: Git prints the 3 paths and exits with status 1 and empty stderr.
@@ -108,6 +126,7 @@ pub(crate) fn resolve_repo_paths(directory: &Path, check_head: bool) -> Result<O
                 git_dir: bytes_to_path(lines[1]),
                 common_dir: bytes_to_path(lines[2]),
                 has_head: false,
+                head_oid: None,
             }));
         }
     } else if output.status.success() && lines.len() == 3 {
@@ -116,6 +135,7 @@ pub(crate) fn resolve_repo_paths(directory: &Path, check_head: bool) -> Result<O
             git_dir: bytes_to_path(lines[1]),
             common_dir: bytes_to_path(lines[2]),
             has_head: false,
+            head_oid: None,
         }));
     }
 
@@ -138,12 +158,160 @@ pub(crate) fn resolve_repo_paths(directory: &Path, check_head: bool) -> Result<O
         "--path-format=absolute",
         "--git-common-dir",
     ]))?;
-    let has_head =
-        check_head && optional(&worktree, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some();
+    let head_oid = check_head
+        .then(|| optional(&worktree, &["rev-parse", "--verify", "--quiet", "HEAD"]))
+        .flatten();
+    let has_head = head_oid.is_some();
     Ok(Some(RepoPaths {
         worktree,
         git_dir: bytes_to_path(strip_trailing_newline(&git_dir_bytes)),
         common_dir: bytes_to_path(strip_trailing_newline(&common_dir_bytes)),
         has_head,
+        head_oid,
     }))
+}
+
+const DEFAULT_BASE_REFS: &[&str] = &[
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/upstream/HEAD",
+    "refs/heads/main",
+    "refs/heads/master",
+    "refs/heads/trunk",
+    "refs/remotes/origin/main",
+    "refs/remotes/origin/master",
+];
+
+fn default_base_candidates(repository: &Path) -> Vec<(String, String)> {
+    let Ok(data) = checked(git(repository).args([
+        "for-each-ref",
+        "--format=%(refname)%00%(symref)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/upstream/HEAD",
+        "refs/heads/main",
+        "refs/heads/master",
+        "refs/heads/trunk",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ])) else {
+        return Vec::new();
+    };
+    let mut found: HashMap<&str, (&str, &str)> = HashMap::new();
+    for line in data.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let mut fields = line.split('\0');
+        let (
+            Some(refname),
+            Some(symref),
+            Some(obj_type),
+            Some(obj_oid),
+            Some(peeled_type),
+            Some(peeled_oid),
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        )
+        else {
+            continue;
+        };
+        let commit_oid = if obj_type == "commit" && !obj_oid.is_empty() {
+            obj_oid
+        } else if peeled_type == "commit" && !peeled_oid.is_empty() {
+            peeled_oid
+        } else {
+            continue;
+        };
+        found.insert(refname, (symref, commit_oid));
+    }
+    let mut candidates = Vec::new();
+    for &refname in DEFAULT_BASE_REFS {
+        let Some(&(symref, oid)) = found.get(refname) else {
+            continue;
+        };
+        let is_remote_head = matches!(
+            refname,
+            "refs/remotes/origin/HEAD" | "refs/remotes/upstream/HEAD"
+        );
+        if is_remote_head && symref.is_empty() {
+            continue;
+        }
+        let display_ref = if !symref.is_empty() { symref } else { refname };
+        candidates.push((display_ref.to_owned(), oid.to_owned()));
+    }
+    candidates
+}
+
+fn display_base_name(reference: &str) -> String {
+    reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/remotes/"))
+        .unwrap_or(reference)
+        .to_owned()
+}
+
+pub(crate) fn resolve_base_branch(repository: &Path) -> BaseBranchResolution {
+    let configured = optional(repository, &["config", "--get", "rockstar.baseBranch"]);
+    let candidates: Vec<(String, String)> = if let Some(base) = configured.as_ref() {
+        optional(
+            repository,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{base}^{{commit}}"),
+            ],
+        )
+        .into_iter()
+        .map(|oid| (base.clone(), oid))
+        .collect()
+    } else {
+        default_base_candidates(repository)
+    };
+    for (base, oid) in candidates {
+        let Some(merge_base) = optional(repository, &["merge-base", "HEAD", &oid]) else {
+            continue;
+        };
+        return BaseBranchResolution::Resolved(BaseBranch {
+            name: display_base_name(&base),
+            merge_base,
+        });
+    }
+    match configured {
+        Some(base) => BaseBranchResolution::UnresolvedConfigured(base),
+        None => BaseBranchResolution::None,
+    }
+}
+
+fn collect_subdir_tree(directory: PathBuf, targets: &mut HashSet<PathBuf>) {
+    if !targets.insert(directory.clone()) {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                collect_subdir_tree(entry.path(), targets);
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_git_watch_dirs(repo: &RepoPaths) -> HashSet<PathBuf> {
+    let mut dirs = HashSet::new();
+    for dir in [&repo.git_dir, &repo.common_dir] {
+        dirs.insert(dir.clone());
+        collect_subdir_tree(dir.join("refs"), &mut dirs);
+        let reftable = dir.join("reftable");
+        if reftable.is_dir() {
+            collect_subdir_tree(reftable, &mut dirs);
+        }
+    }
+    dirs
 }

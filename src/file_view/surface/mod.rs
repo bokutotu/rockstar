@@ -20,6 +20,9 @@ pub(crate) const TEXT_PADDING_Y: Pixels = px(4.);
 pub(crate) const TEXT_PADDING_LEFT: Pixels = px(8.);
 pub(crate) const TEXT_PADDING_RIGHT: Pixels = px(16.);
 pub(crate) const GUTTER_PADDING_X: Pixels = px(8.);
+pub(crate) const GUTTER_CHANGE_BAR_WIDTH: Pixels = px(3.);
+pub(crate) const GUTTER_CHANGE_BAR_GAP: Pixels = px(1.);
+pub(crate) const GUTTER_CHANGE_STRIP_WIDTH: Pixels = px(8.);
 pub(crate) const SCROLLBAR_THICKNESS: Pixels = px(10.);
 pub(crate) const SCROLLBAR_THUMB_THICKNESS: Pixels = px(6.);
 pub(crate) const SCROLLBAR_MIN_THUMB: Pixels = px(24.);
@@ -87,6 +90,8 @@ pub(crate) struct SurfaceState {
     pub inline_hints: Vec<InlineHint>,
     /// Sorted LSP CodeLens items.
     pub code_lenses: Vec<CodeLensItem>,
+    /// Per-line Git change decorations (branch committed + uncommitted).
+    pub git_changes: Vec<crate::file_view::git_gutter::LineGitChange>,
     /// Active closed folds (shared with DisplayProjection).
     pub folds: Vec<FoldSpan>,
     /// IME composition state.
@@ -136,6 +141,7 @@ impl SurfaceState {
             diagnostics: Vec::new(),
             inline_hints: Vec::new(),
             code_lenses: Vec::new(),
+            git_changes: Vec::new(),
             folds: Vec::new(),
             preedit: String::new(),
             preedit_selection: 0..0,
@@ -230,7 +236,9 @@ impl SurfaceState {
 
     pub(crate) fn compute_gutter_width(&self, total_lines: usize) -> Pixels {
         let digits = (total_lines.max(1).ilog10() as usize + 1).max(3);
-        let width = self.cell_width * digits as f32 + GUTTER_PADDING_X * 2.;
+        let width = self.cell_width * digits as f32
+            + GUTTER_PADDING_X * 2.
+            + GUTTER_CHANGE_STRIP_WIDTH;
         px(f32::from(width).ceil())
     }
 }

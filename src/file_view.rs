@@ -22,6 +22,7 @@ use crate::{
 };
 mod documentation;
 mod editing;
+pub(crate) mod git_gutter;
 mod integrations;
 mod keys;
 mod lsp;
@@ -67,6 +68,7 @@ pub(crate) struct FileView {
     indent: usize,
     lsp_ui: LspViewState,
     preview: Option<preview::MarkdownPreview>,
+    git_gutter: git_gutter::GitGutterState,
 }
 
 impl gpui_kit::EventEmitter<crate::markdown::OpenLink> for FileView {}
@@ -106,8 +108,13 @@ impl FileView {
         let surface = SurfaceState::new(language, line_count);
 
         cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
-        cx.observe_window_activation(window, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.recheck_git_baseline(window, cx);
+            }
+            cx.notify();
+        })
+        .detach();
         cx.on_blur(&focus, window, |this, _, cx| {
             this.vim.pending.clear();
             if let Some(insert) = &mut this.insert {
@@ -148,6 +155,7 @@ impl FileView {
                 this.surface.rebuild_projection(line_count);
                 this.sync_selections(cx);
                 this.schedule_highlight(window, cx);
+                this.update_git_gutter(window, cx);
             }
             cx.notify();
         })
@@ -183,9 +191,11 @@ impl FileView {
             indent,
             lsp_ui,
             preview: None,
+            git_gutter: git_gutter::GitGutterState::default(),
         };
         view.init_lsp(window, cx);
         view.schedule_highlight(window, cx);
+        view.refresh_git_baseline(window, cx);
         view
     }
 

@@ -10,11 +10,12 @@ use gpui_kit::{
 };
 
 use super::{
-    GUTTER_PADDING_X, SCROLLBAR_MIN_THUMB, SCROLLBAR_THICKNESS, SCROLLBAR_THUMB_THICKNESS,
-    TEXT_PADDING_LEFT, TEXT_PADDING_RIGHT, TEXT_PADDING_Y, highlight::LineDecorations,
+    GUTTER_CHANGE_BAR_GAP, GUTTER_CHANGE_BAR_WIDTH, GUTTER_CHANGE_STRIP_WIDTH, GUTTER_PADDING_X,
+    SCROLLBAR_MIN_THUMB, SCROLLBAR_THICKNESS, SCROLLBAR_THUMB_THICKNESS, TEXT_PADDING_LEFT,
+    TEXT_PADDING_RIGHT, TEXT_PADDING_Y, cache::GutterTone, highlight::LineDecorations,
 };
 use crate::{
-    file_view::{FileView, vim::next},
+    file_view::{FileView, git_gutter::LineGitChange, vim::next},
     mode::Mode,
 };
 
@@ -36,6 +37,8 @@ struct PaintPalette {
     foreground: Hsla,
     caret_color: Hsla,
     scrollbar_color: Hsla,
+    branch_change_color: Hsla,
+    uncommitted_change_color: Hsla,
 }
 
 pub(crate) struct SourceSurfaceElement {
@@ -62,6 +65,7 @@ pub(crate) struct PreparedRow {
     body_shaped: ShapedLine,
     lens_shaped: Option<ShapedLine>,
     gutter_shaped: ShapedLine,
+    git_change: LineGitChange,
 }
 
 pub(crate) struct SurfacePrepaint {
@@ -179,6 +183,8 @@ impl Element for SourceSurfaceElement {
                 foreground,
                 caret_color: theme.caret,
                 scrollbar_color: muted_foreground.opacity(0.35),
+                branch_change_color: theme.info,
+                uncommitted_change_color: theme.warning,
             };
             (
                 font,
@@ -218,6 +224,7 @@ impl Element for SourceSurfaceElement {
                 foreground,
                 muted_foreground,
                 diagnostic_colors,
+                (palette.branch_change_color, palette.uncommitted_change_color),
                 window,
             );
             view.surface.cell_width = view.surface.cache.cell_width;
@@ -400,14 +407,24 @@ impl Element for SourceSurfaceElement {
                 } else {
                     line.abs_diff(cursor_line)
                 };
-                let gutter_color = if is_current {
-                    foreground
+                let git_change = view
+                    .surface
+                    .git_changes
+                    .get(line)
+                    .copied()
+                    .unwrap_or_default();
+                let (gutter_tone, gutter_color) = if git_change.uncommitted {
+                    (GutterTone::Uncommitted, palette.uncommitted_change_color)
+                } else if git_change.branch {
+                    (GutterTone::Branch, palette.branch_change_color)
+                } else if is_current {
+                    (GutterTone::Active, foreground)
                 } else {
-                    muted_foreground
+                    (GutterTone::Muted, muted_foreground)
                 };
                 let gutter_shaped = view.surface.cache.gutter_label(
                     gutter_number,
-                    is_current,
+                    gutter_tone,
                     &font,
                     font_size,
                     gutter_color,
@@ -503,6 +520,7 @@ impl Element for SourceSurfaceElement {
                     body_shaped,
                     lens_shaped,
                     gutter_shaped,
+                    git_change,
                 });
             }
 
@@ -720,6 +738,8 @@ impl Element for SourceSurfaceElement {
             foreground: fg,
             caret_color,
             scrollbar_color,
+            branch_change_color,
+            uncommitted_change_color,
         } = prepaint.palette;
 
         let focus = self.view.read(cx).focus.clone();
@@ -850,10 +870,15 @@ impl Element for SourceSurfaceElement {
                     ));
                 }
 
+                let digits_right = prepaint.gutter_bounds.right()
+                    - GUTTER_CHANGE_STRIP_WIDTH
+                    - GUTTER_PADDING_X;
+                let uncommitted_x = prepaint.gutter_bounds.right() - GUTTER_CHANGE_BAR_WIDTH;
+                let branch_x = uncommitted_x - GUTTER_CHANGE_BAR_GAP - GUTTER_CHANGE_BAR_WIDTH;
+                let delete_tick_h = px(2.);
+
                 for row in &prepaint.rows {
-                    let x = prepaint.gutter_bounds.right()
-                        - row.gutter_shaped.width
-                        - GUTTER_PADDING_X;
+                    let x = digits_right - row.gutter_shaped.width;
                     let _ = row.gutter_shaped.paint(
                         point(x, row.y),
                         prepaint.line_height,
@@ -862,6 +887,66 @@ impl Element for SourceSurfaceElement {
                         window,
                         cx,
                     );
+                    let change = row.git_change;
+                    if change.branch {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(branch_x, row.y),
+                                size(GUTTER_CHANGE_BAR_WIDTH, prepaint.line_height),
+                            ),
+                            branch_change_color,
+                        ));
+                    } else {
+                        if change.branch_deleted_above {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(branch_x, row.y),
+                                    size(GUTTER_CHANGE_BAR_WIDTH, delete_tick_h),
+                                ),
+                                branch_change_color,
+                            ));
+                        }
+                        if change.branch_deleted_below {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(branch_x, row.y + prepaint.line_height - delete_tick_h),
+                                    size(GUTTER_CHANGE_BAR_WIDTH, delete_tick_h),
+                                ),
+                                branch_change_color,
+                            ));
+                        }
+                    }
+                    if change.uncommitted {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(uncommitted_x, row.y),
+                                size(GUTTER_CHANGE_BAR_WIDTH, prepaint.line_height),
+                            ),
+                            uncommitted_change_color,
+                        ));
+                    } else {
+                        if change.uncommitted_deleted_above {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(uncommitted_x, row.y),
+                                    size(GUTTER_CHANGE_BAR_WIDTH, delete_tick_h),
+                                ),
+                                uncommitted_change_color,
+                            ));
+                        }
+                        if change.uncommitted_deleted_below {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(
+                                        uncommitted_x,
+                                        row.y + prepaint.line_height - delete_tick_h,
+                                    ),
+                                    size(GUTTER_CHANGE_BAR_WIDTH, delete_tick_h),
+                                ),
+                                uncommitted_change_color,
+                            ));
+                        }
+                    }
                 }
             },
         );
