@@ -49,6 +49,15 @@ impl FileView {
         {
             return true;
         }
+        if self.diff_side().is_some()
+            && !self.search_open
+            && !self.pending()
+            && (key.modifiers.platform || key.modifiers.control)
+            && !key.modifiers.alt
+            && self.diff_shortcut(key, window, cx)
+        {
+            return true;
+        }
         let escape = crate::keymap::Key::from_keystroke(key).is_cancel_alias();
         if escape {
             if self.search_open {
@@ -117,6 +126,40 @@ impl FileView {
             }
             self.set_mode(Mode::Insert, cx);
             self.select(cx);
+        }
+        true
+    }
+
+    fn diff_shortcut(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match key.key.as_str() {
+            "v" | "x" | "s" if self.read_only() => {
+                self.vim_error("This side of the diff is read-only", window, cx);
+            }
+            "c" | "x" if self.vim.mode.is_visual() => {
+                let op = if key.key == "c" {
+                    Operator::Yank
+                } else {
+                    Operator::Delete
+                };
+                let target = visual_target(&self.buffer.read(cx).text, &self.vim, self.indent);
+                self.operate(op, target, Some('+'), 1, window, cx);
+            }
+            "v" => {
+                if self.vim.mode.is_insert() {
+                    if let Some(item) = cx.read_from_clipboard() {
+                        gpui_kit::EntityInputHandler::paste(self, item, window, cx);
+                    }
+                } else {
+                    self.paste(true, false, Some('+'), 1, window, cx);
+                }
+            }
+            "s" => self.save(window, cx),
+            _ => return false,
         }
         true
     }

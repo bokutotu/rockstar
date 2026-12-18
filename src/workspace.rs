@@ -77,6 +77,7 @@ pub(crate) struct Tab {
     lsp: Entity<crate::lsp::LspWorkspace>,
     vim: Entity<crate::file_view::VimSharedState>,
     items: Vec<OpenItem>,
+    diff_previews: Vec<gpui_kit::WeakEntity<FileBuffer>>,
     item_scroll: ScrollHandle,
     panes: Vec<Entity<Pane>>,
     active: usize,
@@ -175,6 +176,7 @@ impl Tab {
             lsp,
             vim,
             items: Vec::new(),
+            diff_previews: Vec::new(),
             item_scroll: ScrollHandle::new(),
             panes: Vec::new(),
             active: 0,
@@ -283,10 +285,10 @@ impl Tab {
                 self.previous_pane = Some(self.panes[self.active].entity_id());
                 self.active = index;
                 if !cx.global::<Mode>().is_overlay() {
-                    let mode = match &self.panes[index].read(cx).content {
-                        PaneContent::File(view) => view.read(cx).mode(),
-                        _ => Mode::Normal,
-                    };
+                    let mode = self.panes[index]
+                        .read(cx)
+                        .editor(cx)
+                        .map_or(Mode::Normal, |view| view.read(cx).mode());
                     cx.set_global(mode);
                 }
                 self.reveal_active_item(cx);
@@ -783,6 +785,7 @@ impl Tab {
             }
         };
         if let Some(buffer) = self.find_buffer(&canonical, cx) {
+            self.retain_file(&buffer, window, cx);
             self.vim.update(cx, |vim, _| vim.macros.waiting = false);
             self.show_item(pane_id, buffer.entity_id(), window, cx);
             let activate = self.visible
@@ -833,18 +836,10 @@ impl Tab {
                 };
                 match result {
                     Ok(document) => {
-                        let buffer = this.find_buffer(&document.path, cx).unwrap_or_else(|| {
-                            let buffer = cx.new(|_| document);
-                            match this.lsp.update(cx, |lsp, cx| lsp.bind(&buffer, cx)) {
-                                Ok(binding) => buffer.update(cx, |buffer, _| buffer.lsp = binding),
-                                Err(error) => window.push_notification(
-                                    Notification::error(format!("{error:#}")),
-                                    cx,
-                                ),
-                            }
-                            this.register_item(OpenItem::File(buffer.clone()), cx);
-                            buffer
-                        });
+                        let buffer = this
+                            .find_buffer(&document.path, cx)
+                            .unwrap_or_else(|| cx.new(|_| document));
+                        this.retain_file(&buffer, window, cx);
                         this.show_item(pane_id, buffer.entity_id(), window, cx);
                         let activate = this.visible
                             && this.panes[this.active] == pane
@@ -897,7 +892,7 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        let Some(file) = self.panes[self.active].read(cx).file() else {
+        let Some(file) = self.panes[self.active].read(cx).writable_editor(cx) else {
             anyhow::bail!("This pane has no file to save.");
         };
         file.update(cx, |file, cx| file.save(window, cx));
@@ -911,13 +906,14 @@ impl Tab {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         let pane_id = self.panes[self.active].entity_id();
-        let Some(file) = self.panes[self.active].read(cx).file() else {
+        let Some(file) = self.panes[self.active].read(cx).writable_editor(cx) else {
             anyhow::bail!("This pane has no file to save.");
         };
         let buffer = file.read(cx).buffer.clone();
         if only_if_dirty && !buffer.read(cx).dirty() {
             return self.close_pane_by_id(pane_id, window, cx);
         }
+        let item_id = self.panes[self.active].read(cx).item_id(cx);
         let buffer_id = buffer.entity_id();
         self.pending_close = Some(cx.subscribe_in(
             &buffer,
@@ -928,9 +924,9 @@ impl Tab {
                     let still_showing = this
                         .panes
                         .iter()
-                        .find(|p| p.entity_id() == pane_id)
-                        .and_then(|p| p.read(cx).item_id(cx))
-                        == Some(buffer_id);
+                        .find(|p| p.entity_id() == pane_id && p.read(cx).item_id(cx) == item_id)
+                        .and_then(|p| p.read(cx).writable_editor(cx))
+                        .is_some_and(|file| file.read(cx).buffer.entity_id() == buffer_id);
                     if still_showing
                         && !buffer.read(cx).dirty()
                         && let Err(error) = this.close_pane_by_id(pane_id, window, cx)
@@ -954,7 +950,7 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        let Some(file) = self.panes[self.active].read(cx).file() else {
+        let Some(file) = self.panes[self.active].read(cx).editor(cx) else {
             anyhow::bail!("This pane has no file to jump in.");
         };
         file.update(cx, |file, cx| {
@@ -981,7 +977,7 @@ impl Tab {
         &mut self,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        if let Some(file) = self.panes[self.active].read(cx).file() {
+        if let Some(file) = self.panes[self.active].read(cx).editor(cx) {
             file.update(cx, |file, cx| {
                 file.clear_search_highlights();
                 cx.notify();
@@ -1171,7 +1167,7 @@ impl Tab {
             self.pending.clear();
             return terminal.update(cx, |terminal, cx| terminal.key(key, window, cx));
         }
-        let file = self.panes[self.active].read(cx).file();
+        let file = self.panes[self.active].read(cx).editor(cx);
         let diff = self.panes[self.active].read(cx).diff();
         if matches!(mode, Mode::Search | Mode::LspPopup) {
             self.pending.clear();
@@ -1282,13 +1278,13 @@ impl Tab {
             cx.set_global(Mode::CommandPalette);
             return true;
         }
-        if let Some(file) = file {
-            return file.update(cx, |file, cx| file.key(key, window, cx));
-        }
         if let Some(diff) = diff
             && diff.update(cx, |diff, cx| diff.key(key, window, cx))
         {
             return true;
+        }
+        if let Some(file) = file {
+            return file.update(cx, |file, cx| file.key(key, window, cx));
         }
         if let Some(terminal) = &terminal
             && terminal.update(cx, |terminal, cx| terminal.key(key, window, cx))
@@ -1359,7 +1355,7 @@ impl Tab {
     ) -> anyhow::Result<()> {
         let file = self.panes[self.active]
             .read(cx)
-            .file()
+            .writable_editor(cx)
             .ok_or_else(|| anyhow::anyhow!("This pane has no file to reload."))?;
         let buffer = file.read(cx).buffer.clone();
         let state = buffer.read(cx);

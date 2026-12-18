@@ -1,4 +1,4 @@
-//! Retained read-only diff items; view state stays local to each pane.
+//! Retained diff items; editor and tree view state stay local to each pane.
 mod git;
 mod model;
 mod presentation;
@@ -10,6 +10,7 @@ mod watch;
 
 pub(crate) use model::DiffSnapshot;
 pub(crate) use model::{DiffRequest, IndexAction, LocalFilter};
+pub(crate) use presentation::{DiffRows, DiffSide, RowKind};
 pub(crate) use view::DiffView;
 pub(crate) use watch::DiffWatches;
 

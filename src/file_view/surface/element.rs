@@ -79,6 +79,7 @@ pub(crate) struct SurfacePrepaint {
     gutter_bounds: Bounds<Pixels>,
     text_bounds: Bounds<Pixels>,
     rows: Vec<PreparedRow>,
+    diff: Option<super::diff::DiffOverlay>,
     selection_quads: Vec<(Bounds<Pixels>, Hsla)>,
     indent_guides: Vec<Bounds<Pixels>>,
     current_row_y: Option<Pixels>,
@@ -255,6 +256,7 @@ impl Element for SourceSurfaceElement {
 
             // Step 1: Resolve pending cursor reveal BEFORE computing visible rows,
             // so jumps like `G` or `5000G` paint both body and gutter in sync on frame 1.
+            let scroll_before_reveal = view.surface.scroll;
             if view.surface.reveal_cursor {
                 view.surface.reveal_cursor = false;
                 let cursor_display_row = view.surface.projection.line_to_display_row(cursor_line);
@@ -398,7 +400,7 @@ impl Element for SourceSurfaceElement {
                 let lens_y = lens_row.map(|r| origin_y + line_height * r as f32);
 
                 let is_current = line == cursor_line;
-                if is_current {
+                if is_current && view.diff_side().is_none() {
                     current_row_y = Some(y);
                 }
 
@@ -422,14 +424,18 @@ impl Element for SourceSurfaceElement {
                 } else {
                     (GutterTone::Muted, muted_foreground)
                 };
-                let gutter_shaped = view.surface.cache.gutter_label(
-                    gutter_number,
-                    gutter_tone,
-                    &font,
-                    font_size,
-                    gutter_color,
-                    window,
-                );
+                let gutter_shaped = if view.diff_side().is_some() {
+                    ShapedLine::default()
+                } else {
+                    view.surface.cache.gutter_label(
+                        gutter_number,
+                        gutter_tone,
+                        &font,
+                        font_size,
+                        gutter_color,
+                        window,
+                    )
+                };
                 max_gutter_label_width = max_gutter_label_width.max(gutter_shaped.width);
 
                 if let Some(cached) = view.surface.cache.get(line) {
@@ -692,7 +698,16 @@ impl Element for SourceSurfaceElement {
             view.surface.metrics.cache_hits = cache_hits;
             view.surface.metrics.annotation_checks = annotation_checks;
 
+            let diff = view.diff_side().map(|_| {
+                if scroll_before_reveal != view.surface.scroll {
+                    cx.notify(); // Mirror cursor-driven scrolling to the other side.
+                }
+                super::diff::DiffOverlay::prepare(
+                    &self.view, view, first_display..last_display_excl, window, cx,
+                )
+            });
             SurfacePrepaint {
+                diff,
                 surface_hitbox,
                 lens_hitboxes,
                 palette,
@@ -706,7 +721,7 @@ impl Element for SourceSurfaceElement {
                 selection_quads,
                 indent_guides,
                 current_row_y,
-                cursor_rect,
+                cursor_rect: cursor_rect.filter(|_| focused || view.diff_side().is_none()),
                 cursor_is_block,
                 cursor_active: active_focus,
                 cursor_glyph,
@@ -752,6 +767,16 @@ impl Element for SourceSurfaceElement {
 
         // Background for the entire editor surface.
         window.paint_quad(fill(bounds, editor_bg));
+        window.paint_quad(fill(
+            Bounds::new(
+                bounds.origin,
+                size(prepaint.gutter_bounds.size.width, bounds.size.height),
+            ),
+            gutter_bg,
+        ));
+        if let Some(diff) = &mut prepaint.diff {
+            diff.paint(prepaint.gutter_bounds, window, cx);
+        }
 
         // 1. Paint text area with strict content mask clipping.
         let text_origin_x = prepaint.text_origin_x;
@@ -848,18 +873,14 @@ impl Element for SourceSurfaceElement {
         );
 
         // 2. Paint gutter area with strict content mask clipping in the SAME pass.
-        window.paint_quad(fill(
-            Bounds::new(
-                bounds.origin,
-                size(prepaint.gutter_bounds.size.width, bounds.size.height),
-            ),
-            gutter_bg,
-        ));
         window.with_content_mask(
             Some(ContentMask {
                 bounds: prepaint.gutter_bounds,
             }),
             |window| {
+                if prepaint.diff.is_some() {
+                    return;
+                }
                 if let (Some(y), Some(bg)) = (prepaint.current_row_y, active_line_bg) {
                     window.paint_quad(fill(
                         Bounds::new(
@@ -960,7 +981,12 @@ impl Element for SourceSurfaceElement {
         }
 
         // Cursor styles.
-        window.set_cursor_style(CursorStyle::IBeam, &prepaint.surface_hitbox);
+        let cursor = if prepaint.diff.is_some() && prepaint.gutter_bounds.contains(&window.mouse_position()) {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        };
+        window.set_cursor_style(cursor, &prepaint.surface_hitbox);
         for (hb, _) in &prepaint.lens_hitboxes {
             if hb.contains(&window.mouse_position()) {
                 window.set_cursor_style(CursorStyle::PointingHand, &prepaint.surface_hitbox);

@@ -124,8 +124,9 @@ impl Pane {
             .files
             .entry(id)
             .or_insert_with(|| {
-                let view =
-                    cx.new(|cx| FileView::new(buffer.clone(), vim, self.jumps.clone(), window, cx));
+                let view = cx.new(|cx| {
+                    FileView::new(buffer.clone(), vim, self.jumps.clone(), None, window, cx)
+                });
                 cx.subscribe(&view, |_, _, event: &crate::file_view::Navigate, cx| {
                     cx.emit(event.clone())
                 })
@@ -189,7 +190,14 @@ impl Pane {
         cx.notify();
     }
 
-    pub(crate) fn show_diff(&mut self, session: Entity<DiffSession>, cx: &mut Context<Self>) {
+    pub(crate) fn show_diff(
+        &mut self,
+        session: Entity<DiffSession>,
+        tab: gpui_kit::WeakEntity<crate::workspace::Tab>,
+        vim: Entity<crate::file_view::VimSharedState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = session.entity_id();
         if self.item_id(cx) != Some(id) {
             self.set_content_visible(false, cx);
@@ -198,8 +206,15 @@ impl Pane {
             .diffs
             .entry(id)
             .or_insert_with(|| {
-                let view = cx.new(|cx| DiffView::new(session, cx));
-                cx.subscribe(&view, |_, _, event: &crate::diff::ReviewToPi, cx| cx.emit(event.clone())).detach();
+                let view = cx.new(|cx| DiffView::new(session, tab, vim, window, cx));
+                cx.subscribe(&view, |_, _, event: &crate::file_view::VimEvent, cx| {
+                    cx.emit(event.clone())
+                })
+                .detach();
+                cx.subscribe(&view, |_, _, event: &crate::diff::ReviewToPi, cx| {
+                    cx.emit(event.clone())
+                })
+                .detach();
                 view
             })
             .clone();
@@ -268,6 +283,9 @@ impl Pane {
         }
         self.terminals.remove(&id);
         self.diffs.remove(&id);
+        for diff in self.diffs.values() {
+            diff.update(cx, |diff, cx| diff.forget_buffer(id, cx));
+        }
         if displayed {
             self.content = PaneContent::Plain;
             self.request += 1;
@@ -324,11 +342,21 @@ impl Pane {
         }
     }
 
+    pub(crate) fn editor(&self, cx: &App) -> Option<Entity<FileView>> {
+        self.file()
+            .or_else(|| self.diff()?.read(cx).active_editor())
+    }
+
+    pub(crate) fn writable_editor(&self, cx: &App) -> Option<Entity<FileView>> {
+        self.editor(cx).filter(|file| !file.read(cx).read_only())
+    }
+
     /// Source editors keep their own Vim g-prefix; these read-only views share
     /// workspace-level gg/G navigation instead.
     pub(crate) fn has_scroll_edges(&self, cx: &App) -> bool {
         match &self.content {
-            PaneContent::Chat(_) | PaneContent::Diff(_) | PaneContent::Terminal(_) => true,
+            PaneContent::Chat(_) | PaneContent::Terminal(_) => true,
+            PaneContent::Diff(view) => view.read(cx).active_editor().is_none(),
             PaneContent::File(view) => view.read(cx).preview_active(),
             _ => false,
         }

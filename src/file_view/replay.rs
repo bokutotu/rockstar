@@ -66,6 +66,16 @@ impl FileView {
                     | Action::UndoLine
                     | Action::InsertLast
             );
+        if self.read_only()
+            && (changing
+                || matches!(
+                    command.action,
+                    Action::Save | Action::Undo | Action::Redo | Action::UndoTime(_) | Action::Repeat
+                ))
+        {
+            self.vim_error("This side of the diff is read-only", window, cx);
+            return;
+        }
         if changing {
             let text = &self.buffer.read(cx).text;
             let visual = self.vim.mode.is_visual().then(|| {

@@ -38,10 +38,10 @@ fn open_file_view<'a>(
     });
     let name = PathBuf::from(name);
     let (view, vcx) = cx.add_window_view(|window, cx| {
-        let buffer = cx.new(|_| FileBuffer::from_text_for_test(name, text));
+        let buffer = cx.new(|_| FileBuffer::from_disk_text(name, text));
         let shared = cx.new(|_| VimSharedState::default());
         let jumps = cx.new(|_| JumpList::default());
-        FileView::new(buffer, shared, jumps, window, cx)
+        FileView::new(buffer, shared, jumps, None, window, cx)
     });
     VisualTestContext::update(vcx, |window, cx| {
         let focus = view.read(cx).focus.clone();

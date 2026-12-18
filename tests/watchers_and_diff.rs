@@ -117,6 +117,156 @@ fn git_fast(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
+fn assert_clipboard(cx: &mut TestAppContext, expected: &str) {
+    let text = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(text.as_deref(), Some(expected));
+}
+
+#[gpui_kit::test]
+fn diff_yank_paste_undo_and_save_survive_tree_navigation(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("diff-edit");
+    git_fast(&ws.dir, &["init", "-q", "-b", "main"]);
+    ws.write("a.txt", "first\r\nold\ttext\r\nlast\r\n");
+    git_fast(&ws.dir, &["add", "a.txt"]);
+    git_fast(&ws.dir, &["commit", "-q", "-m", "init"]);
+    let original = "first\r\nnew\r\nextra\r\nlast\r\n";
+    ws.write("a.txt", original);
+    ws.write("b.txt", "other\n");
+    let window = common::open_app(&ws.dir, HeadlessHooks::default(), cx);
+    common::run_command(window, "diff", cx);
+
+    // Copy across an alignment spacer: no line numbers, expanded tabs or fake lines.
+    common::input(window, "sl", cx);
+    common::press(window, "tab", cx);
+    common::input(window, "2G\"+2yy", cx);
+    assert_clipboard(cx, "old\ttext\nlast\n");
+    common::input(window, "dd", cx);
+    common::press(window, "tab", cx);
+    common::input(window, "2G\"+p", cx);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find(("diff-old-line", 2usize)).value(),
+            Some("old\ttext")
+        );
+        assert_eq!(
+            window.find(("diff-new-line", 2usize)).value(),
+            Some("old\ttext")
+        );
+    })
+    .unwrap();
+    common::input(window, "u", cx);
+    common::input(window, "ggA", cx);
+    common::input(window, "変更", cx);
+    common::press(window, "escape", cx);
+    assert_eq!(ws.read("a.txt"), original);
+
+    // The ordinary editor and diff share a single buffer and undo history.
+    common::press(window, "ctrl-n", cx);
+    common::input(window, "gg\"+yy", cx);
+    assert_clipboard(cx, "first変更\n");
+    common::press(window, "ctrl-p", cx);
+    common::input(window, "shrj", cx);
+    common::press(window, "enter", cx);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find(("diff-new-line", 0usize)).value(),
+            Some("other")
+        );
+    })
+    .unwrap();
+    common::input(window, "k", cx);
+    common::press(window, "enter", cx);
+    common::input(window, "sl", cx);
+    common::run_command(window, "w", cx);
+    assert_eq!(ws.read("a.txt"), "first変更\r\nnew\r\nextra\r\nlast\r\n");
+    // The palette must restore the active editor, not the file tree.
+    common::input(window, "gg\"+yy", cx);
+    assert_clipboard(cx, "first変更\n");
+}
+
+#[gpui_kit::test]
+fn diff_mouse_copy_and_paste_into_worktree_only(cx: &mut TestAppContext) {
+    use gpui_kit::{point, px};
+    let ws = common::TempWorkspace::new("diff-mouse");
+    git_fast(&ws.dir, &["init", "-q", "-b", "main"]);
+    ws.write("a.txt", "before\n");
+    git_fast(&ws.dir, &["add", "a.txt"]);
+    git_fast(&ws.dir, &["commit", "-q", "-m", "init"]);
+    ws.write("a.txt", "after\n");
+    let window = common::open_app(&ws.dir, HeadlessHooks::default(), cx);
+    common::run_command(window, "diff", cx);
+    cx.update_window(window, |_, window, cx| {
+        let gutter = window.find(("diff-old-line", 0usize)).bounds();
+        let start = point(gutter.right() + px(2.), gutter.center().y);
+        window.drag(start, start + point(px(150.), px(0.)), cx);
+    })
+    .unwrap();
+    common::settle(window, cx);
+    common::press(window, "ctrl-c", cx);
+    assert_clipboard(cx, "before");
+    cx.update_window(window, |_, window, cx| {
+        let gutter = window.find(("diff-new-line", 0usize)).bounds();
+        let editor = window.find("diff-new-editor").bounds();
+        let pos = point(gutter.right() + px(2.), gutter.center().y);
+        window.click_at("diff-new-editor", pos - editor.origin, cx);
+    })
+    .unwrap();
+    common::settle(window, cx);
+    common::input(window, "v$", cx);
+    common::press(window, "ctrl-v", cx);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find(("diff-new-line", 0usize)).value(),
+            Some("before")
+        );
+    })
+    .unwrap();
+    common::input(window, "u0i", cx);
+    common::press(window, "ctrl-v", cx);
+    common::press(window, "escape", cx);
+    common::run_command(window, "w", cx);
+    assert_eq!(ws.read("a.txt"), "beforeafter\n");
+    common::run_command(window, "stage", cx);
+    common::input(window, "sl", cx);
+    common::input(window, "dd", cx);
+    common::press(window, "ctrl-v", cx);
+    common::press(window, "escape", cx);
+    common::input(window, "\"+yy", cx);
+    assert_clipboard(cx, "beforeafter\n");
+    assert_eq!(ws.read("a.txt"), "beforeafter\n");
+}
+
+#[gpui_kit::test]
+fn diff_scroll_keeps_comment_gutters_aligned_after_edit(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("diff-scroll");
+    git_fast(&ws.dir, &["init", "-q", "-b", "main"]);
+    let source: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+    ws.write("a.txt", &source);
+    git_fast(&ws.dir, &["add", "a.txt"]);
+    git_fast(&ws.dir, &["commit", "-q", "-m", "init"]);
+    ws.write("a.txt", &format!("extra\n{source}"));
+    let window = common::open_app(&ws.dir, HeadlessHooks::default(), cx);
+    common::run_command(window, "diff", cx);
+    common::input(window, "slO", cx);
+    common::input(window, "another", cx);
+    common::press(window, "escape", cx);
+    common::input(window, "G", cx);
+    cx.update_window(window, |_, window, cx| {
+        let left = window.find(("diff-old-line", 101usize));
+        let right = window.find(("diff-new-line", 101usize));
+        assert_eq!(left.value(), Some("line 100"));
+        assert_eq!(right.value(), left.value());
+        assert_eq!(right.bounds().top(), left.bounds().top());
+        window.click(("diff-old-line", 101usize), cx);
+    })
+    .unwrap();
+    common::settle(window, cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("save-review-comment").is_some());
+    })
+    .unwrap();
+}
+
 /// Observe rendered gutter change bars strictly from painted quads inside `fileview`,
 /// deriving row geometry from the line-1 cursor block (no internal metrics or hardcoded constants).
 fn gutter_change_bars(

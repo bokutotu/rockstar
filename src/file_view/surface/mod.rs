@@ -1,5 +1,6 @@
 //! Custom high-performance single-pass code editor surface for FileView.
 pub(crate) mod cache;
+mod diff;
 pub(crate) mod element;
 pub(crate) mod highlight;
 mod ime;

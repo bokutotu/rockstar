@@ -142,6 +142,60 @@ impl Tab {
         self.buffers()
             .find(|buffer| buffer.read(cx).path == path)
             .cloned()
+            .or_else(|| {
+                self.diff_previews
+                    .iter()
+                    .filter_map(|weak| weak.upgrade())
+                    .find(|buffer| buffer.read(cx).path == path)
+            })
+    }
+
+    /// Browsing a diff must not open a tab for every preview. On first edit,
+    /// retain the actual buffer just like a file opened through the finder.
+    pub(crate) fn diff_buffer(
+        &mut self,
+        path: PathBuf,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<FileBuffer> {
+        if let Some(buffer) = self.find_buffer(&path, cx) {
+            return buffer;
+        }
+        let buffer = cx.new(|_| FileBuffer::from_disk_text(path, text.to_owned()));
+        self.diff_previews.retain(|weak| weak.upgrade().is_some());
+        self.diff_previews.push(buffer.downgrade());
+        let mut retained = false;
+        cx.observe_in(&buffer, window, move |this, buffer, window, cx| {
+            if !retained && buffer.read(cx).dirty() {
+                retained = true;
+                this.retain_file(&buffer, window, cx);
+            }
+        })
+        .detach();
+        buffer
+    }
+
+    pub(super) fn retain_file(
+        &mut self,
+        buffer: &Entity<FileBuffer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .items
+            .iter()
+            .any(|item| item.id() == buffer.entity_id())
+        {
+            return;
+        }
+        match self.lsp.update(cx, |lsp, cx| lsp.bind(buffer, cx)) {
+            Ok(binding) => buffer.update(cx, |buffer, _| buffer.lsp = binding),
+            Err(error) => window.push_notification(Notification::error(format!("{error:#}")), cx),
+        }
+        self.diff_previews
+            .retain(|weak| weak.entity_id() != buffer.entity_id());
+        self.register_item(OpenItem::File(buffer.clone()), cx);
     }
 
     pub(super) fn register_item(&mut self, item: OpenItem, cx: &mut Context<Self>) -> EntityId {
@@ -243,6 +297,7 @@ impl Tab {
         let Some(item) = self.items.iter().find(|item| item.id() == item_id).cloned() else {
             return;
         };
+        let tab = cx.entity().downgrade();
         pane.update(cx, |pane, cx| {
             // Explicit selection also invalidates any earlier load/connection.
             pane.request += 1;
@@ -251,7 +306,9 @@ impl Tab {
                 OpenItem::File(buffer) => pane.show_file(buffer, self.vim.clone(), window, cx),
                 OpenItem::Terminal(session) => pane.show_terminal(session, window, cx),
                 OpenItem::Media(session) => pane.show_media(session, window, cx),
-                OpenItem::Diff(session) => pane.show_diff(session, cx),
+                OpenItem::Diff(session) => {
+                    pane.show_diff(session, tab, self.vim.clone(), window, cx)
+                }
             }
             pane.set_content_visible(self.visible, cx);
         });

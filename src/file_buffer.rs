@@ -69,13 +69,17 @@ impl FileBuffer {
             .canonicalize()
             .with_context(|| format!("Cannot open {}", path.display()))?;
         let saved_text = read_disk(&path)?;
+        Ok(Self::from_disk_text(path, saved_text))
+    }
+
+    pub(crate) fn from_disk_text(path: PathBuf, saved_text: String) -> Self {
         let text = saved_text
             .strip_prefix('\u{feff}')
             .unwrap_or(&saved_text)
             .replace("\r\n", "\n");
         let line_starts = compute_line_starts(&text);
         let saved_normalized = text.clone();
-        Ok(Self {
+        Self {
             undo: UndoTree::new(),
             clean_undo_node: Some(0),
             path,
@@ -86,30 +90,6 @@ impl FileBuffer {
             saved_text,
             saved_normalized,
             is_dirty: false,
-            insert_group: None,
-            replay_group: None,
-            positions: BufferPositions::default(),
-            saving: false,
-            disk_state: DiskState::Current,
-            disk_epoch: 0,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_text_for_test(path: PathBuf, text: String) -> Self {
-        let line_starts = compute_line_starts(&text);
-        let saved_normalized = text.clone();
-        Self {
-            undo: UndoTree::new(),
-            clean_undo_node: Some(0),
-            path,
-            saved_text: text.clone(),
-            saved_normalized,
-            is_dirty: false,
-            text,
-            line_starts,
-            version: 0,
-            lsp: None,
             insert_group: None,
             replay_group: None,
             positions: BufferPositions::default(),
@@ -179,8 +159,8 @@ impl FileBuffer {
         self.is_dirty
     }
 
-    pub(crate) fn saved_text(&self) -> String {
-        self.saved_text.clone()
+    pub(crate) fn saved_text(&self) -> &str {
+        &self.saved_text
     }
 
     pub(crate) fn fail_save(&mut self, cx: &mut Context<Self>) {

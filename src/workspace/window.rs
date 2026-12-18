@@ -209,7 +209,7 @@ impl WorkspaceWindow {
     fn active_file(&self, cx: &App) -> Option<Entity<crate::file_view::FileView>> {
         let tab = self.active_tab();
         let tab = tab.read(cx);
-        tab.panes[tab.active].read(cx).file()
+        tab.panes[tab.active].read(cx).editor(cx)
     }
     fn schedule_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.replay_task.is_some() && !self.vim.read(cx).macros.running {

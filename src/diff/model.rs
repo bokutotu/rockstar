@@ -1,4 +1,4 @@
-//! Read-only comparisons, independent of Git processes and GPUI.
+//! Comparison snapshots, independent of Git processes and GPUI.
 use std::{ops::Range, path::PathBuf, time::Duration};
 
 use similar::{DiffTag, TextDiff};
@@ -206,7 +206,7 @@ impl DiffDocument {
     }
 }
 
-fn build_hunks(before: &str, after: &str) -> Vec<DiffHunk> {
+pub(super) fn build_hunks(before: &str, after: &str) -> Vec<DiffHunk> {
     // Bound pathological comparisons. Similar falls back to larger (but valid)
     // replacement blocks when its deadline is reached.
     TextDiff::configure()

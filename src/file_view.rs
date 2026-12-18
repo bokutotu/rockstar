@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    diff::{DiffRows, DiffSide},
     file_buffer::{self, FileBuffer},
     mode::{Mode, text_key},
     syntax::language_settings,
@@ -71,6 +72,8 @@ pub(crate) struct FileView {
     git_gutter: git_gutter::GitGutterState,
 }
 
+pub(crate) struct CommentLine(pub usize);
+impl gpui_kit::EventEmitter<CommentLine> for FileView {}
 impl gpui_kit::EventEmitter<crate::markdown::OpenLink> for FileView {}
 
 impl FileView {
@@ -85,6 +88,7 @@ impl FileView {
         buffer: Entity<FileBuffer>,
         shared: Entity<VimSharedState>,
         jumps: Entity<JumpList>,
+        diff: Option<DiffRows>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -105,11 +109,12 @@ impl FileView {
         };
         let focus = cx.focus_handle();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
-        let surface = SurfaceState::new(language, line_count);
+        let mut surface = SurfaceState::new(language, line_count);
+        surface.projection.diff = diff;
 
         cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            if window.is_window_active() && this.diff_side().is_none() {
                 this.recheck_git_baseline(window, cx);
             }
             cx.notify();
@@ -193,9 +198,11 @@ impl FileView {
             preview: None,
             git_gutter: git_gutter::GitGutterState::default(),
         };
-        view.init_lsp(window, cx);
+        if view.diff_side().is_none() {
+            view.init_lsp(window, cx);
+            view.refresh_git_baseline(window, cx);
+        }
         view.schedule_highlight(window, cx);
-        view.refresh_git_baseline(window, cx);
         view
     }
 
@@ -249,6 +256,14 @@ impl FileView {
                 }
             });
         }));
+    }
+
+    fn diff_side(&self) -> Option<DiffSide> {
+        self.surface.projection.diff.as_ref().map(|d| d.side)
+    }
+
+    pub(crate) fn read_only(&self) -> bool {
+        matches!(self.diff_side(), Some(DiffSide::Before | DiffSide::After))
     }
 
     pub(crate) fn mode(&self) -> Mode {
@@ -351,11 +366,14 @@ impl FileView {
     pub(crate) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let buffer = self.buffer.clone();
         let state = buffer.read(cx);
-        if state.saving {
+        if self.read_only() || state.saving {
             return;
         }
-        let (path, expected, contents) =
-            (state.path.clone(), state.saved_text(), state.serialized());
+        let (path, expected, contents) = (
+            state.path.clone(),
+            state.saved_text().to_owned(),
+            state.serialized(),
+        );
         buffer.update(cx, |buffer, cx| {
             buffer.saving = true;
             buffer.disk_epoch += 1;
@@ -443,11 +461,16 @@ impl Render for FileView {
             status
         };
         let aria_label = format!("File {}", buffer.path.display());
-        let is_markdown = language_settings(&buffer.path).0 == "markdown";
+        let diff = self.diff_side();
+        let is_markdown = diff.is_none() && language_settings(&buffer.path).0 == "markdown";
         let entity = cx.entity();
 
         div()
-            .id("fileview")
+            .id(match diff {
+                Some(DiffSide::Before) => "diff-old-editor",
+                Some(_) => "diff-new-editor",
+                None => "fileview",
+            })
             .role(Role::Group)
             .aria_label(aria_label)
             .test_support()
@@ -515,17 +538,19 @@ impl Render for FileView {
                         })),
                 )
             })
-            .child(
-                div()
-                    .id("file-status")
-                    .role(Role::Status)
-                    .aria_label(status.clone())
-                    .px_2()
-                    .py_1()
-                    .bg(cx.theme().muted)
-                    .child(status)
-                    .test_support(),
-            )
+            .when(diff.is_none(), |view| {
+                view.child(
+                    div()
+                        .id("file-status")
+                        .role(Role::Status)
+                        .aria_label(status.clone())
+                        .px_2()
+                        .py_1()
+                        .bg(cx.theme().muted)
+                        .child(status)
+                        .test_support(),
+                )
+            })
             .into_any_element()
     }
 }

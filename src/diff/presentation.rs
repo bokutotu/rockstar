@@ -1,157 +1,146 @@
-//! Full-source parsing and row alignment, prepared off the UI thread.
-use super::model::{DiffDocument, DiffEntry};
-use crate::syntax::language_settings;
-use gpui_kit::{
-    HighlightStyle, SharedString, StyledText,
-    component::{Rope, highlighter::SyntaxHighlighter, input::HighlightStyleResolver},
-};
-use similar::DiffableStr as _;
-use std::{ops::Range, path::Path};
+//! Align the two editor surfaces without inserting padding into either buffer.
+use super::model::DiffHunk;
+use std::ops::Range;
 
-pub(super) struct HighlightedLine {
-    text: SharedString,
-    source: Range<usize>,
-    // Source-relative byte positions; each tab becomes four display spaces.
-    tabs: Vec<usize>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiffSide {
+    Before,
+    After,
+    Worktree,
 }
 
-impl HighlightedLine {
-    fn display_offset(&self, source_offset: usize) -> usize {
-        let offset = source_offset.clamp(self.source.start, self.source.end) - self.source.start;
-        offset + self.tabs.partition_point(|&tab| tab < offset) * 3
-    }
+struct Span {
+    lines: Range<usize>,
+    rows: Range<usize>,
 }
 
-pub(super) struct HighlightedSource {
-    lines: Vec<HighlightedLine>,
-    // Retain the parsed source, not theme-specific colors. The public
-    // highlighter API resolves captures against a theme when a line is drawn.
-    highlighter: Option<SyntaxHighlighter>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowKind {
+    Context,
+    Changed,
+    Gap,
 }
 
-impl HighlightedSource {
-    fn new(path: Option<&Path>, text: Option<&str>) -> Self {
-        let text = text.unwrap_or_default();
-        let highlighter = path.filter(|_| !text.is_empty()).map(|path| {
-            let mut highlighter = SyntaxHighlighter::new(language_settings(path).0);
-            highlighter.update(None, &Rope::from_str(text), None);
-            highlighter
-        });
-        let mut offset = 0;
-        let lines = text
-            .tokenize_lines()
-            .into_iter()
-            .map(|line| {
-                let source = line.trim_end_matches('\n').trim_end_matches('\r');
-                let result = HighlightedLine {
-                    text: source.replace('\t', "    ").into(),
-                    source: offset..offset + source.len(),
-                    tabs: source.match_indices('\t').map(|(i, _)| i).collect(),
-                };
-                offset += line.len();
-                result
-            })
-            .collect();
-        Self { lines, highlighter }
-    }
-
-    fn highlights(
-        &self,
-        index: usize,
-        theme: &dyn HighlightStyleResolver,
-    ) -> Vec<(Range<usize>, HighlightStyle)> {
-        let Some(line) = self.lines.get(index).filter(|line| !line.source.is_empty()) else {
-            return Vec::new();
-        };
-        let Some(highlighter) = &self.highlighter else {
-            return Vec::new();
-        };
-        highlighter
-            .styles(&line.source, theme)
-            .into_iter()
-            .filter(|(range, style)| !range.is_empty() && *style != HighlightStyle::default())
-            .map(|(range, style)| {
-                (
-                    line.display_offset(range.start)..line.display_offset(range.end),
-                    style,
-                )
-            })
-            .collect()
-    }
-
-    pub(super) fn line_text(&self, index: usize) -> SharedString {
-        self.lines
-            .get(index)
-            .map(|line| line.text.clone())
-            .unwrap_or_default()
-    }
-
-    pub(super) fn styled_line(
-        &self,
-        index: usize,
-        theme: &dyn HighlightStyleResolver,
-    ) -> StyledText {
-        let text = self
-            .lines
-            .get(index)
-            .map(|line| line.text.clone())
-            .unwrap_or_default();
-        StyledText::new(text).with_highlights(self.highlights(index, theme))
-    }
+/// Only changed spans need storage. The difference between a span's two end
+/// offsets is the cumulative number of spacer rows on that side.
+pub(crate) struct DiffRows {
+    pub side: DiffSide,
+    spans: Vec<Span>,
+    pub count: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Row {
-    pub before: Option<usize>,
-    pub after: Option<usize>,
-    pub changed: bool,
-}
-
-pub(super) struct PreparedDocument {
-    pub document: DiffDocument,
-    pub before: HighlightedSource,
-    pub after: HighlightedSource,
-    pub rows: Vec<Row>,
-    pub max_columns: usize,
-}
-
-impl PreparedDocument {
-    pub(super) fn new(entry: &DiffEntry, document: DiffDocument) -> Self {
-        let before = HighlightedSource::new(entry.old_path.as_deref(), document.before.text());
-        let after = HighlightedSource::new(entry.new_path.as_deref(), document.after.text());
-        let mut rows = Vec::new();
-        let mut append = |old: Range<usize>, new: Range<usize>, changed| {
-            for offset in 0..old.len().max(new.len()) {
-                rows.push(Row {
-                    before: (offset < old.len()).then_some(old.start + offset),
-                    after: (offset < new.len()).then_some(new.start + offset),
-                    changed,
-                });
-            }
-        };
-        if document.before.text().is_some() && document.after.text().is_some() {
-            let (mut old, mut new) = (0, 0);
-            for hunk in &document.hunks {
-                append(old..hunk.old_lines.start, new..hunk.new_lines.start, false);
-                append(hunk.old_lines.clone(), hunk.new_lines.clone(), true);
-                old = hunk.old_lines.end;
-                new = hunk.new_lines.end;
-            }
-            append(old..before.lines.len(), new..after.lines.len(), false);
+impl DiffRows {
+    pub(super) fn pair(
+        hunks: &[DiffHunk],
+        old_lines: usize,
+        new_lines: usize,
+        editable: bool,
+    ) -> [Self; 2] {
+        let mut old = Vec::with_capacity(hunks.len());
+        let mut new = Vec::with_capacity(hunks.len());
+        let (mut old_pad, mut new_pad) = (0, 0);
+        for hunk in hunks {
+            let start = hunk.old_lines.start + old_pad;
+            let end = start + hunk.old_lines.len().max(hunk.new_lines.len());
+            old.push(Span {
+                lines: hunk.old_lines.clone(),
+                rows: start..end,
+            });
+            new.push(Span {
+                lines: hunk.new_lines.clone(),
+                rows: start..end,
+            });
+            old_pad = end - hunk.old_lines.end;
+            new_pad = end - hunk.new_lines.end;
         }
-        let max_columns = before
-            .lines
-            .iter()
-            .chain(&after.lines)
-            .map(|line| line.text.chars().count())
-            .max()
-            .unwrap_or(0);
-        Self {
-            document,
-            before,
-            after,
-            rows,
-            max_columns,
+        // FileBuffer also has a cursor position following a final newline.
+        let count = (old_lines + old_pad).max(new_lines + new_pad);
+        [
+            Self {
+                side: DiffSide::Before,
+                spans: old,
+                count,
+            },
+            Self {
+                side: if editable {
+                    DiffSide::Worktree
+                } else {
+                    DiffSide::After
+                },
+                spans: new,
+                count,
+            },
+        ]
+    }
+
+    pub(crate) fn row(&self, line: usize) -> usize {
+        let i = self.spans.partition_point(|span| span.lines.end <= line);
+        line + self.padding(i)
+    }
+
+    /// A click within padding maps to the next source line, never a fake line.
+    pub(crate) fn line(&self, row: usize) -> usize {
+        let i = self.spans.partition_point(|span| span.rows.end <= row);
+        let line = row - self.padding(i);
+        self.spans
+            .get(i)
+            .map_or(line, |span| line.min(span.lines.end))
+    }
+
+    fn padding(&self, i: usize) -> usize {
+        self.spans[..i]
+            .last()
+            .map_or(0, |s| s.rows.end - s.lines.end)
+    }
+
+    pub(crate) fn kind(&self, row: usize) -> RowKind {
+        let i = self.spans.partition_point(|span| span.rows.end <= row);
+        match self.spans.get(i) {
+            Some(span) if row >= span.rows.start => {
+                if row - span.rows.start < span.lines.len() {
+                    RowKind::Changed
+                } else {
+                    RowKind::Gap
+                }
+            }
+            _ => RowKind::Context,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alignment_keeps_gaps_out_of_source_coordinates() {
+        let hunks = [
+            DiffHunk {
+                old_lines: 0..0,
+                new_lines: 0..2,
+            },
+            DiffHunk {
+                old_lines: 1..4,
+                new_lines: 3..4,
+            },
+            DiffHunk {
+                old_lines: 5..6,
+                new_lines: 5..5,
+            },
+        ];
+        let [left, right] = DiffRows::pair(&hunks, 7, 6, true);
+        assert_eq!(left.count, right.count);
+        assert_eq!(left.row(0), right.row(2));
+        assert_eq!(left.row(4), right.row(4));
+        assert_eq!(left.kind(1), RowKind::Gap);
+        assert_eq!(right.kind(3), RowKind::Changed);
+        assert_eq!(right.kind(4), RowKind::Gap);
+        assert_eq!(right.line(4), 4);
+        assert_eq!(right.kind(6), RowKind::Context);
+        for (rows, len) in [(&left, 7), (&right, 6)] {
+            for line in 0..len {
+                assert_eq!(rows.line(rows.row(line)), line);
+            }
         }
     }
 }

@@ -26,6 +26,11 @@ impl FileView {
         } else {
             ((rel_y / line_h).floor() as usize).min(total_rows - 1)
         };
+        if let Some(diff) = &self.surface.projection.diff
+            && diff.kind(display_row) == crate::diff::RowKind::Gap
+        {
+            return buffer.line_start(diff.line(display_row));
+        }
         let line = self.surface.projection.display_row_to_line(display_row);
         let line_start = buffer.line_start(line);
         let line_end = buffer.line_end(line);
@@ -74,6 +79,10 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.diff_side().is_some() && self.surface.gutter_bounds.contains(&event.position) {
+            // Diff line numbers are separate review-comment buttons.
+            return;
+        }
         self.focus.focus(window, cx);
         self.dismiss_completion(cx);
         self.dismiss_hover_popup(cx);
@@ -198,7 +207,11 @@ impl FileView {
         self.vim.anchor = cursor;
         self.vim.column = None;
         self.surface.mouse_selecting = true;
-        self.surface.mouse_anchor = cursor;
+        self.surface.mouse_anchor = if self.diff_side().is_some() {
+            offset
+        } else {
+            cursor
+        };
         self.sync_selections(cx);
         self.schedule_lsp_cursor(window, cx);
         window.invalidate_character_coordinates();
@@ -247,6 +260,34 @@ impl FileView {
 
         if self.surface.mouse_selecting {
             let offset = self.point_to_offset(event.position, cx);
+            if self.diff_side().is_some() {
+                // A mouse drag selects the half-open interval between two caret
+                // positions. Vim Visual mode uses inclusive grapheme endpoints.
+                let anchor = self.surface.mouse_anchor;
+                if offset == anchor {
+                    if self.vim.mode.is_visual() {
+                        self.set_mode(Mode::Normal, cx);
+                        self.vim.cursor = normal_cursor(&self.buffer.read(cx).text, offset);
+                        self.sync_selections(cx);
+                    }
+                    return;
+                }
+                if self.vim.mode.is_insert() {
+                    self.finish_insert(window, cx);
+                }
+                if self.vim.mode != Mode::Visual {
+                    self.set_mode(Mode::Visual, cx);
+                }
+                let text = &self.buffer.read(cx).text;
+                (self.vim.anchor, self.vim.cursor) = if offset > anchor {
+                    (anchor, prev(text, offset))
+                } else {
+                    (prev(text, anchor), offset)
+                };
+                self.sync_selections(cx);
+                cx.notify();
+                return;
+            }
             let cursor = if self.vim.mode.is_insert() {
                 offset
             } else {

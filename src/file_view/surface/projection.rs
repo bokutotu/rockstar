@@ -24,6 +24,7 @@ impl HiddenRun {
 #[derive(Default)]
 pub(crate) struct DisplayProjection {
     buffer_lines: usize,
+    pub(crate) diff: Option<crate::diff::DiffRows>,
     hidden_runs: Vec<HiddenRun>,
     total_hidden: usize,
     /// Visible buffer lines that carry an above-line CodeLens row, sorted and unique.
@@ -42,6 +43,10 @@ impl DisplayProjection {
         mut lens_lines: Vec<usize>,
     ) {
         self.buffer_lines = buffer_lines;
+        if self.diff.is_some() {
+            // Folds and CodeLens rows cannot displace one side independently.
+            return;
+        }
         self.hidden_runs.clear();
         self.total_hidden = 0;
 
@@ -95,6 +100,10 @@ impl DisplayProjection {
     }
 
     pub(crate) fn display_row_count(&self) -> usize {
+        if let Some(diff) = &self.diff {
+            // The buffer may have grown while a new comparison is pending.
+            return diff.count.max(diff.row(self.buffer_lines.saturating_sub(1)) + 1);
+        }
         self.buffer_lines.saturating_sub(self.total_hidden) + self.lens_display_rows.len()
     }
 
@@ -183,6 +192,9 @@ impl DisplayProjection {
 
     /// Display row of the source text for `line` (below its CodeLens row, if any).
     pub(crate) fn line_to_display_row(&self, line: usize) -> usize {
+        if let Some(diff) = &self.diff {
+            return diff.row(line);
+        }
         let base = self.nearest_base_row(line);
         self.with_lenses(base)
     }
@@ -200,6 +212,9 @@ impl DisplayProjection {
         }
         let max_row = self.display_row_count().saturating_sub(1);
         let display_row = display_row.min(max_row);
+        if let Some(diff) = &self.diff {
+            return diff.line(display_row).min(self.buffer_lines - 1);
+        }
         self.base_row_to_line(self.without_lenses(display_row))
     }
 
@@ -213,6 +228,11 @@ impl DisplayProjection {
         let end_row = display_rows.end.min(total);
         let first_line = self.display_row_to_line(start_row);
         let last_line = self.display_row_to_line(end_row - 1);
+        if let Some(diff) = &self.diff {
+            return (first_line..=last_line)
+                .filter(|&line| display_rows.contains(&diff.row(line)))
+                .collect();
+        }
 
         let mut lines = Vec::with_capacity(end_row - start_row + 1);
         let mut line = first_line;

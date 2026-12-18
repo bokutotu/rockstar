@@ -67,6 +67,9 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only() {
+            return;
+        }
         let text = {
             let old = &self.buffer.read(cx).text;
             let Some(text) = transaction.apply(old) else {

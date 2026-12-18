@@ -523,7 +523,7 @@ pub(super) fn validate_action(
 ) -> Result<()> {
     ensure!(
         matches!(snapshot.source, DiffSource::Local(_)),
-        "PR diffs are read-only; open :diff to stage local changes"
+        "Open :diff to stage local changes instead of the PR comparison"
     );
     ensure!(
         entry.kind != ChangeKind::Conflict,
