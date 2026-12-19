@@ -20,7 +20,9 @@ pub(crate) enum KeyCode {
     PageDown,
     Home,
     End,
-    F11,
+    F8,
+    F9,
+    F10,
     F12,
     Other,
 }
@@ -69,7 +71,9 @@ impl Key {
             "pagedown" => Some(KeyCode::PageDown),
             "home" => Some(KeyCode::Home),
             "end" => Some(KeyCode::End),
-            "f11" => Some(KeyCode::F11),
+            "f8" => Some(KeyCode::F8),
+            "f9" => Some(KeyCode::F9),
+            "f10" => Some(KeyCode::F10),
             "f12" => Some(KeyCode::F12),
             _ => None,
         };

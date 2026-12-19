@@ -1,4 +1,7 @@
 //! A bounded, non-blocking-for-GPUI stdio JSON-RPC client. No shell is involved.
+#[cfg(test)]
+mod e2e;
+
 use super::{
     adapter::ServerAdapter,
     language::{self, Encoding, ServerKind},

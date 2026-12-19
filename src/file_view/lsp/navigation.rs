@@ -7,6 +7,21 @@ use crate::lsp::{DocumentSnapshot, ServerState, language::Encoding};
 use lsp_types::{CallHierarchyItem, Hover, Location, LocationLink, Position, Uri};
 use serde_json::{Value, json};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::file_view) enum LspRequest {
+    Definition,
+    TypeDefinition,
+    Implementation,
+    /// Vim grr includes the declaration and jumps to a single result.
+    References,
+    /// F8 lists usages, even when there is only one.
+    ReferenceList,
+    CallHierarchy,
+    DocumentSymbol,
+    SignatureHelp,
+    Hover,
+}
+
 impl FileView {
     pub(crate) fn jump_to(
         &mut self,
@@ -49,11 +64,24 @@ impl FileView {
 
     pub(in crate::file_view) fn start_lsp_request(
         &mut self,
-        method: &'static str,
-        capability: &str,
+        request: LspRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (method, capability) = match request {
+            LspRequest::Definition => ("textDocument/definition", "definitionProvider"),
+            LspRequest::TypeDefinition => ("textDocument/typeDefinition", "typeDefinitionProvider"),
+            LspRequest::Implementation => ("textDocument/implementation", "implementationProvider"),
+            LspRequest::References | LspRequest::ReferenceList => {
+                ("textDocument/references", "referencesProvider")
+            }
+            LspRequest::CallHierarchy => {
+                ("textDocument/prepareCallHierarchy", "callHierarchyProvider")
+            }
+            LspRequest::DocumentSymbol => ("textDocument/documentSymbol", "documentSymbolProvider"),
+            LspRequest::SignatureHelp => ("textDocument/signatureHelp", "signatureHelpProvider"),
+            LspRequest::Hover => ("textDocument/hover", "hoverProvider"),
+        };
         let Some(doc) = self.buffer.read(cx).lsp.clone() else {
             self.vim_error("No language server for this file", window, cx);
             return;
@@ -76,15 +104,17 @@ impl FileView {
         };
         let pos = self.vim.cursor;
         let response = doc.update(cx, |doc, cx| {
-            if method == "textDocument/references" {
+            if matches!(request, LspRequest::References | LspRequest::ReferenceList) {
                 let position = doc.session.encoding().position(&snap.text, pos)?;
                 doc.request(
                     method,
                     &snap,
-                    json!({"position":position,"context":{"includeDeclaration":true}}),
+                    json!({"position": position, "context": {
+                        "includeDeclaration": request == LspRequest::References
+                    }}),
                     cx,
                 )
-            } else if method == "textDocument/documentSymbol" {
+            } else if request == LspRequest::DocumentSymbol {
                 doc.request(method, &snap, json!({}), cx)
             } else {
                 doc.request_at(method, &snap, pos, cx)
@@ -97,18 +127,26 @@ impl FileView {
         self.lsp_ui.generation += 1;
         let generation = self.lsp_ui.generation;
         let encoding = session.encoding();
-        self.lsp_ui.tag_origin = (method == "textDocument/definition").then(|| self.location(cx));
-        if method == "textDocument/prepareCallHierarchy" {
+        self.lsp_ui.tag_origin = (request == LspRequest::Definition).then(|| self.location(cx));
+        let popup = match request {
+            LspRequest::ReferenceList => Some(("References", Content::References(Vec::new()))),
+            LspRequest::CallHierarchy => Some((
+                "Call hierarchy",
+                Content::Calls {
+                    direction: Direction::Incoming,
+                    roots: Vec::new(),
+                },
+            )),
+            _ => None,
+        };
+        if let Some((title, content)) = popup {
             self.show_popup(
                 Popup::new(
                     snap.clone(),
                     encoding,
-                    "Call hierarchy".into(),
+                    title.into(),
                     "Loading…".into(),
-                    Content::Calls {
-                        direction: Direction::Incoming,
-                        roots: Vec::new(),
-                    },
+                    content,
                 ),
                 window,
                 cx,
@@ -126,7 +164,7 @@ impl FileView {
                 if this.lsp_ui.generation != generation
                     || !doc.read(cx).is_current(&snap, cx)
                     || this.vim.cursor != pos
-                    || (method == "textDocument/hover" && this.vim.mode != Mode::Normal)
+                    || (request == LspRequest::Hover && this.vim.mode != Mode::Normal)
                     || (!this.focus.is_focused(window)
                         && !this.lsp_ui.focus.is_focused(window))
                 {
@@ -143,11 +181,28 @@ impl FileView {
                         return;
                     }
                 };
-                match method {
-                    "textDocument/definition"
-                    | "textDocument/typeDefinition"
-                    | "textDocument/implementation"
-                    | "textDocument/references" => match lsp_locations(value) {
+                match request {
+                    LspRequest::ReferenceList => {
+                        let Some(popup) = &mut this.lsp_ui.popup else {
+                            return;
+                        };
+                        match serde_json::from_value::<Option<Vec<Location>>>(value) {
+                            Ok(locations) => {
+                                let locations = locations.unwrap_or_default();
+                                popup.title = format!("References ({})", locations.len());
+                                popup.message.clear();
+                                popup.set_content(Content::References(locations));
+                            }
+                            Err(error) => {
+                                popup.message = "Request failed".into();
+                                Self::lsp_error(error, window, cx);
+                            }
+                        }
+                    }
+                    LspRequest::Definition
+                    | LspRequest::TypeDefinition
+                    | LspRequest::Implementation
+                    | LspRequest::References => match lsp_locations(value) {
                         Ok(locations) => this.show_locations(
                             locations
                                 .into_iter()
@@ -155,10 +210,10 @@ impl FileView {
                                 .collect(),
                             snap,
                             encoding,
-                            match method {
-                                "textDocument/references" => "References",
-                                "textDocument/implementation" => "Implementations",
-                                "textDocument/typeDefinition" => "Type definitions",
+                            match request {
+                                LspRequest::References => "References",
+                                LspRequest::Implementation => "Implementations",
+                                LspRequest::TypeDefinition => "Type definitions",
                                 _ => "Definitions",
                             },
                             window,
@@ -166,7 +221,7 @@ impl FileView {
                         ),
                         Err(e) => Self::lsp_error(e, window, cx),
                     },
-                    "textDocument/documentSymbol" => {
+                    LspRequest::DocumentSymbol => {
                         let result = serde_json::from_value::<
                             Option<lsp_types::DocumentSymbolResponse>,
                         >(value);
@@ -201,7 +256,7 @@ impl FileView {
                             Err(error) => Self::lsp_error(error, window, cx),
                         }
                     }
-                    "textDocument/signatureHelp" => {
+                    LspRequest::SignatureHelp => {
                         match serde_json::from_value::<Option<lsp_types::SignatureHelp>>(value) {
                             Ok(Some(help)) if !help.signatures.is_empty() => {
                                 let signature = &help.signatures
@@ -220,7 +275,7 @@ impl FileView {
                             Err(error) => Self::lsp_error(error, window, cx),
                         }
                     }
-                    "textDocument/hover" => match serde_json::from_value::<Option<Hover>>(value) {
+                    LspRequest::Hover => match serde_json::from_value::<Option<Hover>>(value) {
                         Ok(hover) => {
                             match hover.and_then(|hover| hover_markdown(&hover.contents)) {
                                 Some(markdown) => {
@@ -234,28 +289,34 @@ impl FileView {
                         }
                         Err(error) => Self::lsp_error(error, window, cx),
                     },
-                    _ => match serde_json::from_value::<Option<Vec<CallHierarchyItem>>>(value) {
-                        Ok(items) => {
-                            if let Some(p) = &mut this.lsp_ui.popup {
+                    LspRequest::CallHierarchy => {
+                        let Some(popup) = &mut this.lsp_ui.popup else {
+                            return;
+                        };
+                        match serde_json::from_value::<Option<Vec<CallHierarchyItem>>>(value) {
+                            Ok(items) => {
                                 let roots = items
                                     .unwrap_or_default()
                                     .into_iter()
                                     .map(|i| CallNode::new(i, 0))
                                     .collect::<Vec<_>>();
-                                p.message = if roots.is_empty() {
+                                popup.message = if roots.is_empty() {
                                     "No call hierarchy at this position".into()
                                 } else {
                                     String::new()
                                 };
-                                p.set_content(Content::Calls {
+                                popup.set_content(Content::Calls {
                                     direction: Direction::Incoming,
                                     roots,
                                 });
+                                this.expand_call(window, cx);
                             }
-                            this.expand_call(window, cx);
+                            Err(error) => {
+                                popup.message = "Request failed".into();
+                                Self::lsp_error(error, window, cx);
+                            }
                         }
-                        Err(e) => Self::lsp_error(e, window, cx),
-                    },
+                    }
                 }
                 cx.notify();
             });

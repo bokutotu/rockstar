@@ -6,10 +6,14 @@ mod popup;
 
 use super::documentation::DocumentationPanel;
 use super::*;
-use crate::lsp::{DocumentSnapshot, ServerState, language::Encoding};
+use crate::{
+    keymap::KeyCode,
+    lsp::{DocumentSnapshot, RefreshAnnotations, ServerState, language::Encoding},
+};
 use gpui_kit::EventEmitter;
 use lsp_types::{CodeLens, Position, Uri};
 
+pub(super) use self::navigation::LspRequest;
 use completion::CompletionMenu;
 use hover::HoverTooltip;
 use popup::{Content, Direction, Popup};
@@ -38,6 +42,8 @@ pub(super) struct LspViewState {
     generation: u64,
     completion_generation: u64,
     tag_origin: Option<BufferLocation>,
+    /// Present only while this view is peeking, even if a server has no providers.
+    annotation_tasks: Option<Vec<Task<()>>>,
     lens_snapshot: Option<DocumentSnapshot>,
     lenses: Vec<CodeLens>,
 }
@@ -60,6 +66,7 @@ impl LspViewState {
             generation: 0,
             completion_generation: 0,
             tag_origin: None,
+            annotation_tasks: None,
             lens_snapshot: None,
             lenses: Vec::new(),
         }
@@ -87,6 +94,12 @@ impl FileView {
             }
         })
         .detach();
+        cx.subscribe(&doc, |this, doc, _: &RefreshAnnotations, cx| {
+            if let Some(tasks) = &mut this.lsp_ui.annotation_tasks {
+                *tasks = doc.update(cx, |doc, cx| doc.request_annotations(cx));
+            }
+        })
+        .detach();
         cx.observe_in(&doc, window, |this, _, window, cx| {
             this.sync_lsp(cx);
             this.schedule_lsp_cursor(window, cx);
@@ -110,6 +123,7 @@ impl FileView {
     }
 
     pub(crate) fn suspend(&mut self, cx: &mut Context<Self>) {
+        self.hide_lsp_annotations(cx);
         self.cancel_lsp_request();
         self.lsp_ui.cursor_task = None;
         self.lsp_ui.completion_task = None;
@@ -138,10 +152,17 @@ impl FileView {
         cx: &mut Context<Self>,
     ) -> bool {
         let parsed = crate::keymap::Key::from_keystroke(key);
-        if self.lsp_ui.popup.is_some() && self.lsp_ui.focus.contains_focused(window, cx) {
-            if parsed.is_cancel_alias() || key.key == "f11" {
+        let plain = parsed.is_plain() && !parsed.shift;
+        if let Some(popup) = &self.lsp_ui.popup
+            && self.lsp_ui.focus.contains_focused(window, cx)
+        {
+            let toggle = plain
+                && matches!(
+                    (parsed.code, &popup.content),
+                    (KeyCode::F8, Content::References(_)) | (KeyCode::F9, Content::Calls { .. })
+                );
+            if parsed.is_cancel_alias() || toggle {
                 self.close_lsp_popup(window, cx);
-                cx.notify();
                 return true;
             }
             match text_key(key) {
@@ -207,20 +228,20 @@ impl FileView {
                 _ => {}
             }
         }
-        match key.key.as_str() {
-            "f12" => {
-                self.start_lsp_request("textDocument/definition", "definitionProvider", window, cx)
+        match parsed.code {
+            KeyCode::F8 if plain => self.start_lsp_request(LspRequest::ReferenceList, window, cx),
+            KeyCode::F9 if plain => self.start_lsp_request(LspRequest::CallHierarchy, window, cx),
+            KeyCode::F10 if plain => {
+                // Vim replay has no key-up events.
+                if !self.shared.read(cx).macros.running {
+                    self.show_lsp_annotations(cx);
+                }
             }
-            "f11" => self.start_lsp_request(
-                "textDocument/prepareCallHierarchy",
-                "callHierarchyProvider",
-                window,
-                cx,
-            ),
+            KeyCode::F12 => self.start_lsp_request(LspRequest::Definition, window, cx),
             _ if text_key(key) == "K" && self.vim.mode == Mode::Normal => {
-                self.start_lsp_request("textDocument/hover", "hoverProvider", window, cx)
+                self.start_lsp_request(LspRequest::Hover, window, cx)
             }
-            "space" if key.modifiers.control && self.vim.mode.is_insert() => {
+            _ if key.key == "space" && key.modifiers.control && self.vim.mode.is_insert() => {
                 if self
                     .buffer
                     .read(cx)

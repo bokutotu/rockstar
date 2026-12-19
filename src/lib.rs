@@ -30,6 +30,13 @@ mod syntax;
 mod terminal;
 mod workspace;
 
+// Share the headless window helpers with tests that need crate-private transports.
+#[cfg(test)]
+extern crate self as rockstar;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_support;
+
 use std::{
     env,
     os::unix::net::UnixStream,

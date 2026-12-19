@@ -186,33 +186,48 @@ impl SurfaceState {
         self.rebuild_projection(buffer_lines);
     }
 
-    pub(crate) fn set_lsp_overlays(
+    pub(crate) fn set_lsp_highlights(
         &mut self,
-        buffer_lines: usize,
         mut diagnostics: Vec<DiagnosticSpan>,
         mut semantic_tokens: Vec<SemanticSpan>,
-        mut inline_hints: Vec<InlineHint>,
-        mut code_lenses: Vec<CodeLensItem>,
-    ) -> bool {
+    ) {
         diagnostics.sort_unstable_by_key(|d| (d.range.start, d.range.end));
         semantic_tokens.sort_unstable_by_key(|s| (s.range.start, s.range.end));
+        if self.diagnostics != diagnostics || self.semantic_tokens != semantic_tokens {
+            self.diagnostics = diagnostics;
+            self.semantic_tokens = semantic_tokens;
+            self.bump_style_epoch();
+        }
+    }
+
+    pub(crate) fn set_lsp_annotations(
+        &mut self,
+        buffer_lines: usize,
+        cursor_line: usize,
+        mut inline_hints: Vec<InlineHint>,
+        mut code_lenses: Vec<CodeLensItem>,
+    ) {
         inline_hints.sort_unstable_by_key(|h| h.offset);
         code_lenses.sort_unstable_by_key(|l| (l.line, l.offset));
-
-        let changed = self.diagnostics != diagnostics
-            || self.semantic_tokens != semantic_tokens
-            || self.inline_hints != inline_hints
-            || self.code_lenses != code_lenses;
-        if !changed {
-            return false;
+        if self.inline_hints == inline_hints && self.code_lenses == code_lenses {
+            return;
         }
-        self.diagnostics = diagnostics;
-        self.semantic_tokens = semantic_tokens;
         self.inline_hints = inline_hints;
-        self.code_lenses = code_lenses;
-        self.rebuild_projection(buffer_lines);
+        if self.code_lenses != code_lenses {
+            // Keep the cursor line stationary, or the first visible line if the
+            // user has scrolled away from the cursor while holding the key.
+            let anchor = if self.visible_row_range.contains(&cursor_line) {
+                cursor_line
+            } else {
+                self.visible_row_range.start
+            };
+            let before = self.projection.line_to_display_row(anchor);
+            self.code_lenses = code_lenses;
+            self.rebuild_projection(buffer_lines);
+            let after = self.projection.line_to_display_row(anchor);
+            self.scroll.y += self.line_height * (before as f32 - after as f32);
+        }
         self.bump_style_epoch();
-        true
     }
 
     pub(crate) fn max_scroll_y(&self, viewport_height: Pixels) -> Pixels {

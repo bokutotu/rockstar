@@ -92,6 +92,7 @@ impl Popup {
 
 pub(super) enum Content {
     Locations(Vec<Location>),
+    References(Vec<Location>),
     Calls {
         direction: Direction,
         roots: Vec<CallNode>,
@@ -134,7 +135,7 @@ fn flatten_rows(content: &Content) -> Vec<Row> {
         }
     }
     match content {
-        Content::Locations(locations) => locations
+        Content::Locations(locations) | Content::References(locations) => locations
             .iter()
             .map(|location| Row {
                 label: format!(
@@ -428,6 +429,7 @@ impl FileView {
             .id("lsp-popup")
             .role(Role::Group)
             .aria_label(popup.title.clone())
+            .test_support()
             .track_focus(&self.lsp_ui.focus)
             .p_2()
             .flex()
@@ -485,7 +487,11 @@ impl FileView {
             .child(
                 div()
                     .text_color(cx.theme().muted_foreground)
-                    .child("↑/↓ Select · ←/→ Expand · Tab Direction · Enter Open · Esc Close"),
+                    .child(if is_calls {
+                        "↑/↓ Select · ←/→ Expand · Tab Direction · Enter Open · Esc Close"
+                    } else {
+                        "↑/↓ Select · Enter Open · Esc Close"
+                    }),
             );
         Some(
             div()

@@ -259,7 +259,7 @@ fn gutter_aligns_with_body_with_folds_and_code_lenses(cx: &mut TestAppContext) {
                 },
             ];
             v.surface
-                .set_lsp_overlays(line_count, Vec::new(), Vec::new(), Vec::new(), lenses);
+                .set_lsp_annotations(line_count, 0, Vec::new(), lenses);
             v.surface.set_folds(
                 line_count,
                 vec![
@@ -412,8 +412,8 @@ fn large_file_with_many_annotations_uses_binary_search_and_stays_fast(cx: &mut T
                     message: "unused".into(),
                 });
             }
-            v.surface
-                .set_lsp_overlays(line_count, diags, Vec::new(), hints, lenses);
+            v.surface.set_lsp_highlights(diags, Vec::new());
+            v.surface.set_lsp_annotations(line_count, 0, hints, lenses);
             cx.notify();
         });
     });

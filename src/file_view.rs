@@ -114,7 +114,9 @@ impl FileView {
 
         cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && this.diff_side().is_none() {
+            if !window.is_window_active() {
+                this.hide_lsp_annotations(cx);
+            } else if this.diff_side().is_none() {
                 this.recheck_git_baseline(window, cx);
             }
             cx.notify();
@@ -128,6 +130,7 @@ impl FileView {
             }
             this.surface.mouse_selecting = false;
             this.surface.scrollbar_drag = None;
+            this.hide_lsp_annotations(cx);
             this.dismiss_completion(cx);
             this.dismiss_hover_popup(cx);
             if !this.lsp_ui.has_popup() && this.lsp_ui.documentation.is_none() {
@@ -475,6 +478,11 @@ impl Render for FileView {
             .aria_label(aria_label)
             .test_support()
             .track_focus(&self.focus)
+            .on_key_up(cx.listener(|this, event: &gpui_kit::KeyUpEvent, _, cx| {
+                if event.keystroke.key == "f10" {
+                    this.hide_lsp_annotations(cx);
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()

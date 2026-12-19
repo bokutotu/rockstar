@@ -1,4 +1,4 @@
-use super::*;
+use super::{lsp::LspRequest, *};
 use crate::lsp::language;
 use serde_json::json;
 use surface::projection::FoldSpan;
@@ -21,38 +21,14 @@ impl FileView {
             {
                 cx.emit(VimEvent::Workspace(name.into(), count, explicit))
             }
-            "ctrl-]" => {
-                self.start_lsp_request("textDocument/definition", "definitionProvider", window, cx)
-            }
+            "ctrl-]" => self.start_lsp_request(LspRequest::Definition, window, cx),
             "ctrl-t" => self.tag_back(count, cx),
             "gd" | "gD" => self.local_declaration(name == "gD", cx),
-            "grr" => {
-                self.start_lsp_request("textDocument/references", "referencesProvider", window, cx)
-            }
-            "gri" => self.start_lsp_request(
-                "textDocument/implementation",
-                "implementationProvider",
-                window,
-                cx,
-            ),
-            "grt" => self.start_lsp_request(
-                "textDocument/typeDefinition",
-                "typeDefinitionProvider",
-                window,
-                cx,
-            ),
-            "gO" => self.start_lsp_request(
-                "textDocument/documentSymbol",
-                "documentSymbolProvider",
-                window,
-                cx,
-            ),
-            "signature" => self.start_lsp_request(
-                "textDocument/signatureHelp",
-                "signatureHelpProvider",
-                window,
-                cx,
-            ),
+            "grr" => self.start_lsp_request(LspRequest::References, window, cx),
+            "gri" => self.start_lsp_request(LspRequest::Implementation, window, cx),
+            "grt" => self.start_lsp_request(LspRequest::TypeDefinition, window, cx),
+            "gO" => self.start_lsp_request(LspRequest::DocumentSymbol, window, cx),
+            "signature" => self.start_lsp_request(LspRequest::SignatureHelp, window, cx),
             "grn" => self.rename_symbol(window, cx),
             "gra" => self.code_actions(window, cx),
             "[d" | "]d" | "[D" | "]D" => self.diagnostic_jump(name, count, window, cx),

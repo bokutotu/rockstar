@@ -9,6 +9,7 @@ use super::{ScrollbarDrag, ScrollbarDragAxis, TEXT_PADDING_LEFT};
 use crate::{
     file_view::{
         FileView,
+        lsp::LspRequest,
         vim::{boundary, next, normal_cursor, prev},
     },
     mode::Mode,
@@ -158,7 +159,7 @@ impl FileView {
         if event.modifiers.control || event.modifiers.platform {
             self.vim.cursor = normal_cursor(&self.buffer.read(cx).text, offset);
             self.sync_selections(cx);
-            self.start_lsp_request("textDocument/definition", "definitionProvider", window, cx);
+            self.start_lsp_request(LspRequest::Definition, window, cx);
             cx.stop_propagation();
             return;
         }

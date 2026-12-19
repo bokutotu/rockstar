@@ -7,6 +7,35 @@ use gpui_kit::{SharedString, component::highlighter::DiagnosticSeverity};
 use lsp_types::{DocumentHighlight, InlayHintLabel, SemanticTokens, SemanticTokensLegend};
 
 impl FileView {
+    pub(super) fn show_lsp_annotations(&mut self, cx: &mut Context<Self>) {
+        if self.lsp_ui.annotation_tasks.is_some() || self.diff_side().is_some() {
+            return;
+        }
+        let Some(doc) = self.buffer.read(cx).lsp.clone() else {
+            return;
+        };
+        self.lsp_ui.annotation_tasks = Some(doc.update(cx, |doc, cx| doc.request_annotations(cx)));
+        // Reuse results for the current version while fresh requests are pending.
+        self.sync_lsp_annotations(cx);
+        cx.notify();
+    }
+
+    pub(in crate::file_view) fn hide_lsp_annotations(&mut self, cx: &mut Context<Self>) {
+        if self.lsp_ui.annotation_tasks.take().is_none() {
+            return;
+        }
+        self.lsp_ui.lens_snapshot = None;
+        self.lsp_ui.lenses.clear();
+        let buffer = self.buffer.read(cx);
+        self.surface.set_lsp_annotations(
+            buffer.line_count(),
+            buffer.line_of(self.vim.cursor),
+            Vec::new(),
+            Vec::new(),
+        );
+        cx.notify();
+    }
+
     pub(in crate::file_view) fn sync_lsp(&mut self, cx: &mut Context<Self>) {
         // Server positions refer to committed text, not the temporary IME preedit.
         if self.surface.is_composing() {
@@ -49,6 +78,49 @@ impl FileView {
                 }
             }
         }
+        let semantic_tokens = if analysis.semantic_tokens.version == snap.version
+            && let Some(tokens) = analysis.semantic_tokens.value.as_ref()
+        {
+            let mut legend: SemanticTokensLegend = serde_json::from_value(
+                doc.session.capabilities()["semanticTokensProvider"]["legend"].clone(),
+            )
+            .unwrap_or_default();
+            legend.token_types = legend
+                .token_types
+                .into_iter()
+                .map(|name| match name.as_str() {
+                    "parameter" => "variable.parameter".into(),
+                    "typeParameter" => "type".into(),
+                    "enumMember" => "constant".into(),
+                    "method" => "function.method".into(),
+                    "decorator" => "attribute".into(),
+                    _ => name,
+                })
+                .collect();
+            decode_semantic_spans(tokens, &legend, &snap.text, starts, encoding).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.surface
+            .set_lsp_highlights(diagnostics, semantic_tokens);
+        if self.lsp_ui.annotation_tasks.is_some() {
+            self.sync_lsp_annotations(cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_lsp_annotations(&mut self, cx: &App) {
+        let buffer = self.buffer.read(cx);
+        let Some(doc) = &buffer.lsp else {
+            return;
+        };
+        let doc = doc.read(cx);
+        let Ok(snap) = doc.snapshot(cx) else {
+            return;
+        };
+        let encoding = doc.session.encoding();
+        let starts = &snap.line_starts;
+        let analysis = &doc.analysis;
         let mut inline_hints = Vec::new();
         if analysis.inlay_hints.version == snap.version {
             for hint in &analysis.inlay_hints.value {
@@ -86,7 +158,6 @@ impl FileView {
         self.lsp_ui.lenses.clear();
         let mut code_lenses = Vec::new();
         if analysis.code_lenses.version == snap.version {
-            let buffer = self.buffer.read(cx);
             for lens in &analysis.code_lenses.value {
                 let Some(command) = &lens.command else {
                     continue;
@@ -105,39 +176,13 @@ impl FileView {
                 });
             }
         }
-        self.lsp_ui.lens_snapshot = Some(snap.clone());
-        let semantic_tokens = if analysis.semantic_tokens.version == snap.version
-            && let Some(tokens) = analysis.semantic_tokens.value.as_ref()
-        {
-            let mut legend: SemanticTokensLegend = serde_json::from_value(
-                doc.session.capabilities()["semanticTokensProvider"]["legend"].clone(),
-            )
-            .unwrap_or_default();
-            legend.token_types = legend
-                .token_types
-                .into_iter()
-                .map(|name| match name.as_str() {
-                    "parameter" => "variable.parameter".into(),
-                    "typeParameter" => "type".into(),
-                    "enumMember" => "constant".into(),
-                    "method" => "function.method".into(),
-                    "decorator" => "attribute".into(),
-                    _ => name,
-                })
-                .collect();
-            decode_semantic_spans(tokens, &legend, &snap.text, starts, encoding).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let line_count = self.buffer.read(cx).line_count();
-        self.surface.set_lsp_overlays(
-            line_count,
-            diagnostics,
-            semantic_tokens,
+        self.lsp_ui.lens_snapshot = Some(snap);
+        self.surface.set_lsp_annotations(
+            buffer.line_count(),
+            buffer.line_of(self.vim.cursor),
             inline_hints,
             code_lenses,
         );
-        cx.notify();
     }
 
     pub(in crate::file_view) fn schedule_lsp_cursor(

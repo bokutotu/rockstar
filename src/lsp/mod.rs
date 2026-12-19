@@ -45,6 +45,10 @@ pub(crate) struct DocumentAnalysis {
     pub code_lenses: Versioned<Vec<CodeLens>>,
 }
 
+/// Only views currently displaying annotations need to request them again.
+pub(crate) struct RefreshAnnotations;
+impl gpui_kit::EventEmitter<RefreshAnnotations> for DocumentBinding {}
+
 pub(crate) struct DocumentBinding {
     pub buffer: WeakEntity<FileBuffer>,
     pub uri: Uri,
@@ -220,11 +224,12 @@ impl DocumentBinding {
             let _ = this.update(cx, |this, cx| this.refresh_analysis(cx));
         }));
     }
-    fn refresh_analysis(&mut self, cx: &mut Context<Self>) {
+    /// The requesting view owns these tasks, so releasing the key cancels pending
+    /// requests (including lens resolution) without interrupting diagnostics.
+    pub(crate) fn request_annotations(&mut self, cx: &mut Context<Self>) -> Vec<Task<()>> {
         let Ok(snap) = self.snapshot(cx) else {
-            return;
+            return Vec::new();
         };
-        let caps = self.session.capabilities();
         let encoding = self.session.encoding();
         let mut queries = Vec::new();
         if self.session.supports("inlayHintProvider")
@@ -238,6 +243,15 @@ impl DocumentBinding {
         if self.session.supports("codeLensProvider") {
             queries.push(("textDocument/codeLens", json!({})));
         }
+        self.query_analysis(&snap, queries, cx)
+    }
+    fn refresh_analysis(&mut self, cx: &mut Context<Self>) {
+        let Ok(snap) = self.snapshot(cx) else {
+            return;
+        };
+        let caps = self.session.capabilities();
+        let encoding = self.session.encoding();
+        let mut queries = Vec::new();
         if self.session.supports("diagnosticProvider") {
             queries.push(("textDocument/diagnostic", json!({})));
         }
@@ -256,13 +270,23 @@ impl DocumentBinding {
                 ));
             }
         }
+        self.requests = self.query_analysis(&snap, queries, cx);
+        cx.emit(RefreshAnnotations);
+    }
+    fn query_analysis(
+        &mut self,
+        snap: &DocumentSnapshot,
+        queries: Vec<(&'static str, Value)>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Task<()>> {
+        let mut tasks = Vec::new();
         for (method, params) in queries {
-            let Ok(response) = self.request(method, &snap, params, cx) else {
+            let Ok(response) = self.request(method, snap, params, cx) else {
                 continue;
             };
             let snap = snap.clone();
             let session = self.session.clone();
-            self.requests.push(cx.spawn(async move |this, cx| {
+            tasks.push(cx.spawn(async move |this, cx| {
                 let Ok(mut value) = response.recv().await else {
                     return;
                 };
@@ -329,6 +353,7 @@ impl DocumentBinding {
                 });
             }));
         }
+        tasks
     }
 }
 fn null_array(value: Value) -> Value {
