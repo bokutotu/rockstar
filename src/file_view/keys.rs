@@ -361,6 +361,17 @@ impl FileView {
                     "right" => next(&buffer.text, at),
                     "home" => line_start,
                     "end" => buffer.line_end(line),
+                    "up" | "down" | "pageup" | "pagedown"
+                        if self.surface.projection.has_wraps() =>
+                    {
+                        let down = matches!(key.key.as_str(), "down" | "pagedown");
+                        let step = if key.key.starts_with("page") {
+                            self.surface.viewport_rows().saturating_sub(2).max(1)
+                        } else {
+                            1
+                        };
+                        self.move_screen_rows(buffer, at, down, step)
+                    }
                     "up" => {
                         let target_line = line.saturating_sub(1);
                         let s = buffer.line_start(target_line);
@@ -513,6 +524,46 @@ impl FileView {
         }
         Some(resolved)
     }
+    fn move_screen_rows(&self, buffer: &FileBuffer, at: usize, down: bool, count: usize) -> usize {
+        let (row, x) = self.surface.display_position(buffer, at, self.indent);
+        let target = self.surface.projection.move_text_rows(row, down, count);
+        self.surface.offset_at_row(buffer, target, x, self.indent)
+    }
+
+    /// Only screen motions traverse continuations. Plain j/k and 0/$ still
+    /// operate on the original buffer lines, including in operator-pending mode.
+    fn wrapped_motion(&self, key: &str, count: usize, cx: &App) -> Option<usize> {
+        if !self.surface.projection.has_wraps() {
+            return None;
+        }
+        let buffer = self.buffer.read(cx);
+        let at = self.vim.cursor;
+        match key {
+            "gj" | "gk" | "down" | "up" => {
+                let down = matches!(key, "gj" | "down");
+                Some(self.move_screen_rows(buffer, at, down, count))
+            }
+            "g0" | "g^" | "g$" | "gm" => {
+                let (row, _) = self.surface.display_position(buffer, at, self.indent);
+                let width = self.surface.cache.wrap_width?;
+                let x = match key {
+                    "g$" => width,
+                    "gm" => width * 0.5,
+                    _ => px(0.),
+                };
+                let mut to = self.surface.offset_at_row(buffer, row, x, self.indent);
+                if key == "g^" {
+                    let last = self.surface.offset_at_row(buffer, row, width, self.indent);
+                    while to < last && buffer.text[to..].starts_with(char::is_whitespace) {
+                        to = next(&buffer.text, to);
+                    }
+                }
+                Some(normal_cursor(&buffer.text, to))
+            }
+            _ => None,
+        }
+    }
+
     fn resolve_raw(
         &mut self,
         target: &Target,
@@ -545,6 +596,18 @@ impl FileView {
             );
         }
         if let Target::Motion(Motion::Key(key)) = target {
+            if let Some(to) = self.wrapped_motion(key, command.count, cx) {
+                return Some(motion_target(
+                    &self.buffer.read(cx).text,
+                    self.vim.cursor,
+                    to,
+                    false,
+                    key == "g$",
+                    operator,
+                    command.forced,
+                    self.indent,
+                ));
+            }
             if matches!(key.as_str(), "j" | "k" | "up" | "down" | "gj" | "gk") {
                 if let Some(to) = self.folded_motion(
                     matches!(key.as_str(), "j" | "down" | "gj"),
@@ -639,7 +702,10 @@ impl FileView {
             }
             self.vim.column = None;
         } else {
-            let vertical = matches!(source, Target::Motion(Motion::Key(key)) if matches!(key.as_str(), "j" | "k" | "up" | "down" | "gj" | "gk"));
+            // A screen-row motion doesn't preserve the logical column across wraps.
+            let vertical = matches!(source, Target::Motion(Motion::Key(key))
+                if matches!(key.as_str(), "j" | "k") || (!self.surface.projection.has_wraps()
+                    && matches!(key.as_str(), "up" | "down" | "gj" | "gk")));
             let line_end = matches!(source, Target::Motion(Motion::Key(key)) if matches!(key.as_str(), "$" | "end"));
             if vertical {
                 self.vim.column.get_or_insert(old_column);
@@ -1005,12 +1071,39 @@ impl FileView {
         let height = self.surface.line_height;
         let cell = self.surface.cell_width;
         let mut offset = self.surface.scroll;
-        let rows = geometry.rows.len().max(1);
+        let wrapped = self.surface.projection.has_wraps();
         let (current, new_cursor, new_column, disp_col) = {
             let buffer = self.buffer.read(cx);
-            let current = buffer.line_of(self.vim.cursor);
             let max_line = buffer.line_count().saturating_sub(1);
             let disp_col = display_column(&buffer.text, self.vim.cursor, self.indent);
+            let (current, last, start, rows, x) = if wrapped {
+                let (row, x) = self
+                    .surface
+                    .display_position(buffer, self.vim.cursor, self.indent);
+                (
+                    row,
+                    self.surface.projection.display_row_count().saturating_sub(1),
+                    (-offset.y / height).floor() as usize,
+                    self.surface.viewport_rows(),
+                    x,
+                )
+            } else {
+                (
+                    buffer.line_of(self.vim.cursor),
+                    max_line,
+                    geometry.rows.start,
+                    geometry.rows.len().max(1),
+                    px(0.),
+                )
+            };
+            let position = |row, col| {
+                let at = if wrapped {
+                    self.surface.offset_at_row(buffer, row, x, self.indent)
+                } else {
+                    at_column(&buffer.text, buffer.line_start(row), col, self.indent)
+                };
+                normal_cursor(&buffer.text, at)
+            };
             match key {
                 "ctrl-d" | "ctrl-u" | "ctrl-f" | "ctrl-b" | "pageup" | "pagedown" => {
                     let forward = matches!(key, "ctrl-d" | "ctrl-f" | "pagedown");
@@ -1020,35 +1113,39 @@ impl FileView {
                     } else {
                         rows.saturating_sub(2).max(1).saturating_mul(count)
                     };
-                    let line = if forward {
-                        current.saturating_add(amount).min(max_line)
+                    let row = if forward {
+                        current.saturating_add(amount).min(last)
                     } else {
                         current.saturating_sub(amount)
                     };
                     let col = self.vim.column.unwrap_or(disp_col);
-                    let pos = normal_cursor(
-                        &buffer.text,
-                        at_column(&buffer.text, buffer.line_start(line), col, self.indent),
-                    );
-                    let new_row = buffer.line_of(pos);
-                    let old_d = self.surface.projection.line_to_display_row(current);
-                    let new_d = self.surface.projection.line_to_display_row(new_row);
+                    let pos = position(row, col);
+                    let (old_d, new_d) = if wrapped {
+                        (current, row)
+                    } else {
+                        let projection = &self.surface.projection;
+                        (
+                            projection.line_to_display_row(current),
+                            projection.line_to_display_row(buffer.line_of(pos)),
+                        )
+                    };
                     offset.y -= height * (new_d as f32 - old_d as f32);
-                    (current, Some(pos), Some(Some(col)), disp_col)
+                    (current, Some(pos), Some((!wrapped).then_some(col)), disp_col)
                 }
                 "ctrl-e" | "ctrl-y" => {
                     let forward = key == "ctrl-e";
                     let top = if forward {
-                        geometry.rows.start.saturating_add(count).min(max_line)
+                        start.saturating_add(count).min(last)
                     } else {
-                        geometry.rows.start.saturating_sub(count)
+                        start.saturating_sub(count).min(last)
                     };
-                    let line = current.clamp(top, (top + rows - 1).min(max_line));
-                    let pos = normal_cursor(
-                        &buffer.text,
-                        at_column(&buffer.text, buffer.line_start(line), disp_col, self.indent),
-                    );
-                    let top_d = self.surface.projection.line_block_start(top);
+                    let row = current.clamp(top, (top + rows - 1).min(last));
+                    let pos = position(row, disp_col);
+                    let top_d = if wrapped {
+                        top
+                    } else {
+                        self.surface.projection.line_block_start(top)
+                    };
                     offset.y = -(height * top_d as f32);
                     (current, Some(pos), None, disp_col)
                 }
@@ -1068,10 +1165,7 @@ impl FileView {
                     } else {
                         0
                     };
-                    let target_d = self
-                        .surface
-                        .projection
-                        .line_to_display_row(buffer.line_of(pos));
+                    let target_d = self.surface.display_position(buffer, pos, self.indent).0;
                     offset.y = -(height * target_d.saturating_sub(margin) as f32);
                     (current, Some(pos), None, disp_col)
                 }

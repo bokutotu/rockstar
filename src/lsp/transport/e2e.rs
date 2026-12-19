@@ -6,12 +6,15 @@ use gpui_kit::{
     test::TestWindowExt as _,
 };
 
+const ANSWER: &str = "fn answer() -> i32 { 42 }";
+
 fn open_editor(
     cx: &mut TestAppContext,
+    answer_line: &str,
 ) -> (ui::TempWorkspace, AnyWindowHandle, mpsc::Receiver<Mail>) {
     let ws = ui::TempWorkspace::new("lsp-keys");
     // Leave room to scroll when a lens is inserted above the cursor.
-    let source = "\n\nfn answer() -> i32 { 42 }\nfn main() {\n    let x = answer();\n}\n";
+    let source = format!("\n\n{answer_line}\nfn main() {{\n    let x = answer();\n}}\n");
     ws.write("main.rs", &format!("{source}{}", "\n".repeat(100)));
 
     let (mail, requests) = mpsc::channel();
@@ -72,7 +75,7 @@ fn f10_shows_annotations_only_while_held_without_moving_the_cursor_line(cx: &mut
     let (tx, rx) = mpsc::channel();
     let _capture =
         cx.update(|cx| cx.observe_new::<FileView>(move |_, _, cx| tx.send(cx.entity()).unwrap()));
-    let (_ws, window, requests) = open_editor(cx);
+    let (_ws, window, requests) = open_editor(cx, ANSWER);
     let view = rx.try_recv().unwrap();
     let frame = |cx: &TestAppContext| {
         cx.read(|cx| {
@@ -114,8 +117,42 @@ fn f10_shows_annotations_only_while_held_without_moving_the_cursor_line(cx: &mut
 }
 
 #[gpui_kit::test]
+fn screen_motions_skip_code_lens_and_yank_across_a_soft_break(cx: &mut TestAppContext) {
+    let long_line = format!("{ANSWER} // {}", "a".repeat(500));
+    let (_ws, window, requests) = open_editor(cx, &long_line);
+    ui::input(window, "2G", cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    ui::settle(window, cx);
+    respond(&requests);
+    ui::tap_key(window, "f10", cx);
+    respond(&requests);
+    ui::settle(window, cx);
+
+    let above = ui::file_cursor(window, cx);
+    ui::input(window, "gj", cx);
+    let head = ui::file_cursor(window, cx);
+    assert_eq!(head.top(), above.top() + above.size.height * 2.);
+    ui::input(window, "gjg$vl", cx);
+    let selection_end = ui::file_cursor(window, cx);
+    assert_eq!(selection_end.top(), head.top() + head.size.height * 2.);
+    assert_eq!(selection_end.left(), head.left());
+    ui::input(window, "\"+y", cx);
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("aa"));
+
+    ui::input(window, "g0gkgk", cx);
+    assert_eq!(ui::file_cursor(window, cx).origin, above.origin);
+    ui::input(window, "jj", cx);
+    cx.update_window(window, |_, window, _| {
+        let status = window.find("file-status");
+        assert!(status.label().unwrap().starts_with("NORMAL · 4:1 · "));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn f8_lists_a_single_reference_and_waits_for_enter_to_jump(cx: &mut TestAppContext) {
-    let (_ws, window, requests) = open_editor(cx);
+    let (_ws, window, requests) = open_editor(cx, ANSWER);
     ui::input(window, "3Gw", cx);
     ui::press(window, "f8", cx);
     respond(&requests);

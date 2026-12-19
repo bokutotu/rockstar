@@ -10,7 +10,7 @@ use crate::{
     file_view::{
         FileView,
         lsp::LspRequest,
-        vim::{boundary, next, normal_cursor, prev},
+        vim::{next, normal_cursor, prev},
     },
     mode::Mode,
 };
@@ -32,23 +32,10 @@ impl FileView {
         {
             return buffer.line_start(diff.line(display_row));
         }
-        let line = self.surface.projection.display_row_to_line(display_row);
-        let line_start = buffer.line_start(line);
-        let line_end = buffer.line_end(line);
         let rel_x = (pos.x - text_bounds.left() - TEXT_PADDING_LEFT - self.surface.scroll.x)
             .max(px(0.));
-        let local = if let Some(cached) = self.surface.cache.get(line) {
-            cached.source_offset_for_x(rel_x)
-        } else {
-            let approx = (f32::from(rel_x) / f32::from(self.surface.cell_width).max(1.)).round()
-                as usize;
-            buffer
-                .line_str(line)
-                .char_indices()
-                .nth(approx)
-                .map_or(line_end - line_start, |(i, _)| i)
-        };
-        boundary(&buffer.text, (line_start + local).min(line_end))
+        self.surface
+            .offset_at_row(buffer, display_row, rel_x, self.indent)
     }
 
     pub(crate) fn handle_surface_scroll(

@@ -8,8 +8,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Keystroke, Point, ScrollDelta, TestAppContext,
-    WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, Background, Bounds, Keystroke, Pixels, Point, ScrollDelta,
+    TestAppContext, WindowBounds, WindowOptions, component::ActiveTheme as _, px, size,
     test::TestWindowExt as _,
 };
 use rockstar::{HeadlessHooks, open_headless_window};
@@ -101,6 +101,32 @@ pub fn settle(window: AnyWindowHandle, cx: &mut TestAppContext) {
         cx.update_window(window, |_, window, cx| window.render_frame(cx))
             .unwrap();
     }
+}
+
+/// Locate the visible block cursor from the rendered frame, without querying FileView.
+pub fn file_cursor(window: AnyWindowHandle, cx: &mut TestAppContext) -> Bounds<Pixels> {
+    cx.update_window(window, |_, window, cx| {
+        let editor = window.find("fileview").bounds();
+        let status_top = window.find("file-status").bounds().top();
+        let fg = cx.theme().foreground;
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|q| {
+                q.background == Background::from(fg)
+                    || (q.border_color == fg && q.border_widths.top.0 > 0.)
+            })
+            .map(|q| q.bounds.map(|v| px(v.0 / window.scale_factor())))
+            .find(|rect| {
+                editor.contains(&rect.origin)
+                    && rect.right() <= editor.right()
+                    && rect.bottom() <= status_top
+                    && rect.size.width > px(1.)
+                    && rect.size.height > px(1.)
+            })
+            .expect("visible block cursor inside the file editor")
+    })
+    .unwrap()
 }
 
 pub fn open_app_fast(

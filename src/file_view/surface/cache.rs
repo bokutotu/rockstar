@@ -1,9 +1,9 @@
-//! Per-line ShapedLine cache and gutter-number cache for smooth O(visible) scrolling.
-use std::{collections::HashMap, ops::Range};
+//! Per-line layout and gutter-number caches for smooth O(visible) scrolling.
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use gpui_kit::{
-    Font, Hsla, Pixels, ShapedLine, SharedString, TextRun, Window, component::highlighter::HighlightTheme,
-    px,
+    Font, Hsla, Pixels, ShapedLine, SharedString, TextRun, Window, WrappedLine,
+    component::highlighter::HighlightTheme, px,
 };
 
 use super::highlight::{
@@ -45,7 +45,7 @@ pub(crate) struct CachedLine {
     pub display_text: SharedString,
     pub runs: Vec<TextRun>,
     pub map: LineDisplayMap,
-    pub shaped: ShapedLine,
+    pub shaped: Arc<WrappedLine>,
     pub lens_key: Vec<(SharedString, usize)>,
     pub lens: Option<ShapedLensRow>,
     pub indent_cols: usize,
@@ -53,14 +53,53 @@ pub(crate) struct CachedLine {
 }
 
 impl CachedLine {
-    pub(crate) fn x_for_source_offset(&self, local_offset: usize) -> Pixels {
-        let display = self.map.source_to_display(local_offset);
-        self.shaped.x_for_index(display)
+    pub(crate) fn wrap_count(&self) -> usize {
+        self.shaped.wrap_boundaries.len()
     }
 
-    pub(crate) fn source_offset_for_x(&self, x: Pixels) -> usize {
-        let display = self.shaped.closest_index_for_x(x);
-        self.map.display_to_source(display).min(self.line_len)
+    /// Display byte and unwrapped x at the start of a visual row. The sentinel
+    /// after the last row lets ranges end exactly at a soft break.
+    pub(crate) fn row_start(&self, row: usize) -> (usize, Pixels) {
+        if row == 0 {
+            return (0, px(0.));
+        }
+        let layout = &self.shaped.unwrapped_layout;
+        let Some(b) = self.shaped.wrap_boundaries.get(row - 1) else {
+            return (layout.len, layout.width);
+        };
+        let glyph = &layout.runs[b.run_ix].glyphs[b.glyph_ix];
+        (glyph.index, glyph.position.x)
+    }
+
+    pub(crate) fn row_width(&self, row: usize) -> Pixels {
+        self.row_start(row + 1).1 - self.row_start(row).1
+    }
+
+    /// The character at a wrap boundary belongs to the following row.
+    pub(crate) fn position(&self, local: usize) -> (usize, Pixels) {
+        let display = self.map.source_to_display(local);
+        let layout = &self.shaped.unwrapped_layout;
+        let row = self
+            .shaped
+            .wrap_boundaries
+            .partition_point(|b| layout.runs[b.run_ix].glyphs[b.glyph_ix].index <= display);
+        (row, layout.x_for_index(display) - self.row_start(row).1)
+    }
+
+    pub(crate) fn source_offset_at(&self, row: usize, x: Pixels) -> usize {
+        let row = row.min(self.wrap_count());
+        let (start, left) = self.row_start(row);
+        let (end, _) = self.row_start(row + 1);
+        let display = self.shaped.unwrapped_layout.closest_index_for_x(left + x);
+        // Clicking the unused space after a wrapped word must not jump down a row.
+        let display = if display >= end && row < self.wrap_count() {
+            crate::file_view::vim::prev(&self.display_text, end)
+        } else {
+            display.min(end)
+        };
+        self.map
+            .display_to_source(display.max(start))
+            .min(self.line_len)
     }
 }
 
@@ -69,6 +108,7 @@ pub(crate) struct LineCache {
     entries: HashMap<usize, CachedLine>,
     gutter_labels: HashMap<(usize, GutterTone), ShapedLine>,
     font_key: Option<CacheFontKey>,
+    pub(crate) wrap_width: Option<Pixels>,
     frame: u64,
     pub(crate) max_seen_width: Pixels,
     pub(crate) cell_width: Pixels,
@@ -156,6 +196,17 @@ impl LineCache {
         self.entries.get(&line)
     }
 
+    pub(crate) fn measured(&self, line: usize) -> Option<&CachedLine> {
+        self.get(line)
+            .filter(|entry| entry.last_used_frame == self.frame)
+    }
+
+    pub(super) fn layout_for(&self, line: usize, version: i32) -> Option<&CachedLine> {
+        self.get(line).filter(|entry| {
+            entry.text_version == version && entry.shaped.wrap_width == self.wrap_width
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_line(
         &mut self,
@@ -177,6 +228,7 @@ impl LineCache {
         window: &mut Window,
     ) -> (bool, usize) {
         if let Some(entry) = self.entries.get_mut(&line)
+            && entry.shaped.wrap_width == self.wrap_width
             && entry.text_version == text_version
             && entry.style_epoch == style_epoch
             && entry.line_start == line_start
@@ -211,10 +263,11 @@ impl LineCache {
             lens_key.push((item.label.clone(), item.action));
         }
 
-        // Reuse the existing ShapedLine whenever the line-local display text
+        // Reuse the existing layout whenever the line-local display text
         // and runs are identical (e.g. after editing another line or a syntax
         // reparse that did not change this line's highlights).
         if let Some(entry) = self.entries.get_mut(&line)
+            && entry.shaped.wrap_width == self.wrap_width
             && entry.display_text == built.display_text
             && entry.runs == built.runs
             && entry.lens_key == lens_key
@@ -226,18 +279,23 @@ impl LineCache {
             entry.map = built.map;
             entry.indent_cols = compute_indent_cols(line_str, tab_size);
             entry.last_used_frame = self.frame;
-            self.max_seen_width = self.max_seen_width.max(entry.shaped.width);
+            self.max_seen_width = self.max_seen_width.max(entry.shaped.width());
             return (true, annotation_checks);
         }
 
-        let shaped = window.text_system().shape_line(
-            built.display_text.clone(),
-            font_size,
-            &built.runs,
-            None,
-        );
-        let width = shaped.width;
-        self.max_seen_width = self.max_seen_width.max(width);
+        let shaped = window
+            .text_system()
+            .shape_text(
+                built.display_text.clone(),
+                font_size,
+                &built.runs,
+                self.wrap_width,
+                None,
+            )
+            .expect("shape source line")
+            .pop()
+            .expect("one layout per source line");
+        self.max_seen_width = self.max_seen_width.max(shaped.width());
 
         // Shape the whole CodeLens row once and derive clickable x-ranges via x_for_index.
         let lens = if lens_key.is_empty() {
@@ -300,7 +358,7 @@ impl LineCache {
                 display_text: built.display_text,
                 runs: built.runs,
                 map: built.map,
-                shaped,
+                shaped: Arc::new(shaped),
                 lens_key,
                 lens,
                 indent_cols,
@@ -353,6 +411,8 @@ impl LineCache {
         let mut ages: Vec<(usize, u64)> = self
             .entries
             .iter()
+            // The geometry pass still needs all layouts measured in this frame.
+            .filter(|(_, entry)| entry.last_used_frame != self.frame)
             .map(|(&line, entry)| (line, entry.last_used_frame))
             .collect();
         ages.sort_unstable_by_key(|&(_, frame)| frame);

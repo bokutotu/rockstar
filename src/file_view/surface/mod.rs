@@ -16,6 +16,8 @@ use self::{
     highlight::{CodeLensItem, DiagnosticSpan, InlineHint, SemanticSpan, SourceHighlighter},
     projection::{DisplayProjection, FoldSpan},
 };
+use super::vim::{at_column, boundary, display_column};
+use crate::file_buffer::FileBuffer;
 
 pub(crate) const TEXT_PADDING_Y: Pixels = px(4.);
 pub(crate) const TEXT_PADDING_LEFT: Pixels = px(8.);
@@ -230,6 +232,50 @@ impl SurfaceState {
         self.bump_style_epoch();
     }
 
+    pub(crate) fn viewport_rows(&self) -> usize {
+        ((self.text_bounds.size.height / self.line_height) as usize).max(1)
+    }
+
+    pub(crate) fn display_position(
+        &self,
+        buffer: &FileBuffer,
+        offset: usize,
+        tab: usize,
+    ) -> (usize, Pixels) {
+        let line = buffer.line_of(offset);
+        let first = self.projection.line_to_display_row(line);
+        if let Some(cached) = self.cache.layout_for(line, buffer.version) {
+            let (row, x) = cached.position(offset - buffer.line_start(line));
+            return (first + row, x);
+        }
+        let column = display_column(&buffer.text, offset, tab);
+        (first, self.cell_width * column as f32)
+    }
+
+    pub(crate) fn offset_at_row(
+        &self,
+        buffer: &FileBuffer,
+        row: usize,
+        x: Pixels,
+        tab: usize,
+    ) -> usize {
+        let line = self.projection.display_row_to_line(row);
+        let start = buffer.line_start(line);
+        let subrow = row.saturating_sub(self.projection.line_to_display_row(line));
+        if let Some(cached) = self.cache.layout_for(line, buffer.version) {
+            let local = cached.source_offset_at(subrow, x);
+            return boundary(&buffer.text, (start + local).min(buffer.line_end(line)));
+        }
+        // A page jump can land on a line that has not been shaped yet.
+        let columns = self
+            .cache
+            .wrap_width
+            .map_or(0, |w| (w / self.cell_width) as usize);
+        let column = (x / self.cell_width).round() as usize;
+        let target = (subrow * columns).saturating_add(column);
+        at_column(&buffer.text, start, target, tab)
+    }
+
     pub(crate) fn max_scroll_y(&self, viewport_height: Pixels) -> Pixels {
         let total_rows = self.projection.display_row_count().max(1);
         let empty_bottom = (viewport_height * 0.5).max(self.line_height * 3.);
@@ -238,6 +284,9 @@ impl SurfaceState {
     }
 
     pub(crate) fn max_scroll_x(&self, viewport_width: Pixels) -> Pixels {
+        if self.projection.diff.is_none() {
+            return px(0.);
+        }
         let content_width =
             self.cache.max_seen_width + TEXT_PADDING_LEFT + TEXT_PADDING_RIGHT;
         (content_width - viewport_width).max(px(0.))

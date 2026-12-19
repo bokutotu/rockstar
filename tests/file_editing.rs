@@ -1,6 +1,6 @@
 mod common;
 
-use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
+use gpui_kit::{AppContext as _, TestAppContext, point, px, size, test::TestWindowExt as _};
 use rockstar::HeadlessHooks;
 
 fn file_status(window: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext) -> String {
@@ -64,6 +64,82 @@ fn opens_edits_searches_and_saves_file_through_headless_app(cx: &mut TestAppCont
         ws.read("notes.txt"),
         "first line\nsecond found needle line\nthird line\n"
     );
+}
+
+fn first_line_column(status: &str) -> usize {
+    status
+        .strip_prefix("NORMAL · 1:")
+        .and_then(|s| s.split_once(" · "))
+        .and_then(|(col, _)| col.parse().ok())
+        .unwrap_or_else(|| panic!("expected a cursor on line 1, got {status:?}"))
+}
+
+#[gpui_kit::test]
+fn soft_wrap_keeps_click_and_edit_positions_across_resize(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("wrap-resize");
+    let text = format!("a\t{}\nnext", "日本語のテスト".repeat(10));
+    ws.write("wrap.txt", &text);
+    let window = common::open_app_sized(&ws.dir, HeadlessHooks::default(), 380., 600., cx);
+    common::input(window, "\\ff", cx);
+    common::press(window, "enter", cx);
+
+    // Click directly below the first character. This is still source line 1.
+    let first = common::file_cursor(window, cx);
+    let second_row = first.origin + point(px(0.), first.size.height);
+    cx.update_window(window, |_, window, cx| {
+        let editor = window.find("fileview").bounds();
+        let click = second_row + point(px(1.), first.size.height * 0.5);
+        window.click_at("fileview", click - editor.origin, cx);
+    })
+    .unwrap();
+    common::settle(window, cx);
+    let status = file_status(window, cx);
+    let col = first_line_column(&status);
+    assert!(col > 3 && status.contains("Saved"), "got {status:?}");
+    assert_eq!(common::file_cursor(window, cx).origin, second_row);
+
+    cx.simulate_window_resize(window, size(px(2000.), px(600.)));
+    common::settle(window, cx);
+    assert_eq!(file_status(window, cx), status);
+    let unwrapped = common::file_cursor(window, cx);
+    assert_eq!(unwrapped.top(), first.top());
+    assert!(unwrapped.left() > first.left());
+
+    common::input(window, "i", cx);
+    common::input(window, "!", cx);
+    common::press(window, "escape", cx);
+    common::run_command(window, "w", cx);
+    let mut expected = text.clone();
+    expected.insert(text.char_indices().nth(col - 1).unwrap().0, '!');
+    assert_eq!(ws.read("wrap.txt"), expected);
+    common::input(window, "j0", cx);
+    assert!(file_status(window, cx).starts_with("NORMAL · 2:1 · Saved"));
+    assert_eq!(common::file_cursor(window, cx).origin, second_row);
+}
+
+#[gpui_kit::test]
+fn long_wrapped_line_scrolls_vertically_and_reflows_on_delete_and_undo(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("wrap-scroll");
+    ws.write("long.txt", &"x".repeat(2000));
+    let window = common::open_app_sized(&ws.dir, HeadlessHooks::default(), 400., 320., cx);
+    common::input(window, "\\ff", cx);
+    common::press(window, "enter", cx);
+    let first = common::file_cursor(window, cx);
+
+    common::input(window, "$", cx);
+    assert_eq!(first_line_column(&file_status(window, cx)), 2000);
+    let last = common::file_cursor(window, cx);
+    assert!(last.top() > first.top());
+    common::press(window, "ctrl-u", cx);
+    assert!((2..2000).contains(&first_line_column(&file_status(window, cx))));
+    assert_eq!(common::file_cursor(window, cx).top(), last.top());
+
+    common::input(window, "0D", cx);
+    assert!(file_status(window, cx).starts_with("NORMAL · 1:1 · Modified"));
+    assert_eq!(common::file_cursor(window, cx).origin, first.origin);
+    common::input(window, "u$", cx);
+    assert!(file_status(window, cx).starts_with("NORMAL · 1:2000 · Saved"));
+    assert_eq!(common::file_cursor(window, cx).origin, last.origin);
 }
 
 #[gpui_kit::test]

@@ -1,5 +1,9 @@
-//! Fast unwrapped display-row projection for folds and above-line CodeLens rows.
+//! Display-row projection for folds, above-line CodeLens rows and soft wraps.
 use std::ops::Range;
+
+use unicode_width::UnicodeWidthStr as _;
+
+use crate::file_buffer::FileBuffer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FoldSpan {
@@ -21,6 +25,43 @@ impl HiddenRun {
     }
 }
 
+/// Fenwick tree of continuation counts, indexed by buffer line. Measuring a
+/// newly visible line must not require moving every row below it in the file.
+#[derive(Default)]
+struct WrapRows {
+    columns: usize,
+    total: usize,
+    sums: Vec<usize>,
+}
+
+impl WrapRows {
+    fn before(&self, mut line: usize) -> usize {
+        if self.total == 0 {
+            return 0;
+        }
+        let mut sum = 0;
+        while line > 0 {
+            sum += self.sums[line - 1];
+            line &= line - 1;
+        }
+        sum
+    }
+
+    fn set(&mut self, line: usize, count: usize) -> bool {
+        let old = self.before(line + 1) - self.before(line);
+        if count == old {
+            return false;
+        }
+        self.total = self.total - old + count;
+        let mut i = line;
+        while i < self.sums.len() {
+            self.sums[i] = self.sums[i] - old + count;
+            i |= i + 1;
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DisplayProjection {
     buffer_lines: usize,
@@ -31,8 +72,9 @@ pub(crate) struct DisplayProjection {
     lens_lines: Vec<usize>,
     /// Fold-adjusted base rows for each entry in `lens_lines`, sorted and unique.
     lens_base_rows: Vec<usize>,
-    /// Final display rows occupied by the CodeLens rows themselves.
+    /// Rows occupied by the CodeLens rows before soft wrapping.
     lens_display_rows: Vec<usize>,
+    wraps: WrapRows,
 }
 
 impl DisplayProjection {
@@ -47,7 +89,7 @@ impl DisplayProjection {
             // Folds and CodeLens rows cannot displace one side independently.
             return;
         }
-        self.hidden_runs.clear();
+        let previous_folds = std::mem::take(&mut self.hidden_runs);
         self.total_hidden = 0;
 
         if buffer_lines > 0 && !folds.is_empty() {
@@ -78,6 +120,9 @@ impl DisplayProjection {
             }
         }
 
+        if self.wraps.sums.len() != buffer_lines || self.hidden_runs != previous_folds {
+            self.wraps = WrapRows::default();
+        }
         lens_lines.retain(|&line| line < buffer_lines && !self.is_line_hidden(line));
         lens_lines.sort_unstable();
         lens_lines.dedup();
@@ -95,6 +140,45 @@ impl DisplayProjection {
             .collect();
     }
 
+    /// Seed offscreen heights without shaping the entire document. Visible
+    /// rows are corrected from actual glyph positions before the same paint.
+    pub(crate) fn estimate_wraps(&mut self, buffer: &FileBuffer, columns: usize) {
+        if self.diff.is_some() || self.wraps.columns == columns {
+            return;
+        }
+        self.wraps.columns = columns;
+        self.wraps.total = 0;
+        self.wraps.sums.clear();
+        self.wraps.sums.resize(self.buffer_lines, 0);
+        // Build the tree in one pass. Short lines don't need a text scan.
+        for line in 0..self.buffer_lines {
+            let range = buffer.line_range(line);
+            if range.len() > columns && !self.is_line_hidden(line) {
+                let text = &buffer.text[range];
+                let width = if text.is_ascii() {
+                    text.len()
+                } else {
+                    text.width()
+                };
+                let wraps = width.saturating_sub(1) / columns;
+                self.wraps.sums[line] += wraps;
+                self.wraps.total += wraps;
+            }
+            let parent = line | (line + 1);
+            if parent < self.buffer_lines {
+                self.wraps.sums[parent] += self.wraps.sums[line];
+            }
+        }
+    }
+
+    pub(crate) fn set_wrap_count(&mut self, line: usize, count: usize) -> bool {
+        self.diff.is_none() && !self.is_line_hidden(line) && self.wraps.set(line, count)
+    }
+
+    pub(crate) fn has_wraps(&self) -> bool {
+        self.wraps.total != 0
+    }
+
     pub(crate) fn buffer_line_count(&self) -> usize {
         self.buffer_lines
     }
@@ -104,7 +188,9 @@ impl DisplayProjection {
             // The buffer may have grown while a new comparison is pending.
             return diff.count.max(diff.row(self.buffer_lines.saturating_sub(1)) + 1);
         }
-        self.buffer_lines.saturating_sub(self.total_hidden) + self.lens_display_rows.len()
+        self.buffer_lines.saturating_sub(self.total_hidden)
+            + self.lens_display_rows.len()
+            + self.wraps.total
     }
 
     pub(crate) fn is_line_hidden(&self, line: usize) -> bool {
@@ -196,7 +282,7 @@ impl DisplayProjection {
             return diff.row(line);
         }
         let base = self.nearest_base_row(line);
-        self.with_lenses(base)
+        self.with_lenses(base) + self.wraps.before(self.base_row_to_line(base))
     }
 
     /// First display row belonging to `line` (its CodeLens row if present, else its text row).
@@ -215,7 +301,40 @@ impl DisplayProjection {
         if let Some(diff) = &self.diff {
             return diff.line(display_row).min(self.buffer_lines - 1);
         }
-        self.base_row_to_line(self.without_lenses(display_row))
+        if !self.has_wraps() {
+            return self.base_row_to_line(self.without_lenses(display_row));
+        }
+        // Find the last visible line whose block starts at or above this row.
+        let mut low = 0;
+        let mut high = display_row.min(self.buffer_lines - self.total_hidden - 1);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if self.line_block_start(self.base_row_to_line(mid)) <= display_row {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        self.base_row_to_line(low)
+    }
+
+    /// Like a vertical arrow, step through text rows but not CodeLens labels.
+    pub(crate) fn move_text_rows(&self, row: usize, down: bool, count: usize) -> usize {
+        let lenses_before = self.lens_lines.partition_point(|&line| {
+            self.line_block_start(line) < row
+        });
+        let text_row = row - lenses_before;
+        let last = self.display_row_count() - self.lens_lines.len() - 1;
+        let target = if down {
+            text_row.saturating_add(count).min(last)
+        } else {
+            text_row.saturating_sub(count)
+        };
+        // In text-only coordinates each lens is at the start of its line.
+        let lenses_before_target = self.lens_lines.partition_point(|&line| {
+            self.nearest_base_row(line) + self.wraps.before(line) <= target
+        });
+        target + lenses_before_target
     }
 
     /// Collect all non-hidden buffer lines overlapping `display_rows`.

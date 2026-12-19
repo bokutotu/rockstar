@@ -1,11 +1,14 @@
 //! Single-pass GPUI Element rendering text, overlays, cursor, gutter, and scrollbars in lockstep.
-use std::{ops::Range, sync::LazyLock};
+use std::{
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
 
 use gpui_kit::{
     App, Bounds, ContentMask, CursorStyle, Element, ElementId, ElementInputHandler, Entity, Font,
     FontFallbacks, GlobalElementId, Hitbox, HitboxBehavior, Hsla, IntoElement, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
-    ShapedLine, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window,
+    ShapedLine, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
     component::ActiveTheme as _, fill, outline, point, px, relative, size,
 };
 
@@ -62,7 +65,7 @@ impl IntoElement for SourceSurfaceElement {
 pub(crate) struct PreparedRow {
     y: Pixels,
     lens_y: Option<Pixels>,
-    body_shaped: ShapedLine,
+    body_shaped: Arc<WrappedLine>,
     lens_shaped: Option<ShapedLine>,
     gutter_shaped: ShapedLine,
     git_change: LineGitChange,
@@ -250,134 +253,54 @@ impl Element for SourceSurfaceElement {
                 size(text_width, inner_height),
             );
 
+            let scroll_before_reveal = view.surface.scroll;
+            let usable_w = (text_width - TEXT_PADDING_LEFT - TEXT_PADDING_RIGHT).max(px(1.));
+            // Paired diffs share a row grid, so neither side may wrap independently.
+            let wrap_width = view.diff_side().is_none().then_some(usable_w);
+            let resized = view.surface.cache.wrap_width.is_some()
+                && view.surface.cache.wrap_width != wrap_width;
+            let cursor_visible = view
+                .surface
+                .cursor_bounds
+                .is_some_and(|rect| view.surface.text_bounds.intersects(&rect));
+            let reveal = std::mem::take(&mut view.surface.reveal_cursor) || (resized && cursor_visible);
+            // Keep the top byte in view even when resizing partway through a long line.
+            let resize_anchor = resized.then(|| {
+                let top = (-view.surface.scroll.y / line_height).floor() as usize;
+                let at = view.surface.offset_at_row(buffer, top, px(0.), tab_size);
+                (at, view.surface.display_position(buffer, at, tab_size).0)
+            });
+            view.surface.cache.wrap_width = wrap_width;
+            if wrap_width.is_some() {
+                let columns = ((usable_w / view.surface.cell_width) as usize).max(1);
+                view.surface.projection.estimate_wraps(buffer, columns);
+            }
             view.surface.surface_bounds = bounds;
             view.surface.gutter_bounds = gutter_bounds;
             view.surface.text_bounds = text_bounds;
 
-            // Step 1: Resolve pending cursor reveal BEFORE computing visible rows,
-            // so jumps like `G` or `5000G` paint both body and gutter in sync on frame 1.
-            let scroll_before_reveal = view.surface.scroll;
-            if view.surface.reveal_cursor {
-                view.surface.reveal_cursor = false;
-                let cursor_display_row = view.surface.projection.line_to_display_row(cursor_line);
-                let row_top = line_height * cursor_display_row as f32;
-                let row_bottom = row_top + line_height;
-                let margin = (line_height * 3.).min(text_bounds.size.height * 0.4);
-                let view_top = -view.surface.scroll.y;
-                let view_bottom = view_top + text_bounds.size.height;
-                if row_top < view_top + margin {
-                    view.surface.scroll.y = -(row_top - margin).max(px(0.));
-                } else if row_bottom > view_bottom - margin {
-                    view.surface.scroll.y =
-                        -(row_bottom + margin - text_bounds.size.height).max(px(0.));
-                }
-
-                // Shape the cursor line now if needed so horizontal reveal is also exact on frame 1.
-                let line_start = buffer.line_start(cursor_line);
-                let line_str = buffer.line_str(cursor_line);
-                let style_epoch = (view.surface.style_epoch, view.surface.highlighter.epoch);
-                let decorations = LineDecorations {
-                    semantic_tokens: &view.surface.semantic_tokens,
-                    diagnostics: &view.surface.diagnostics,
-                    inline_hints: &view.surface.inline_hints,
-                };
-                view.surface.cache.ensure_line(
-                    cursor_line,
-                    line_str,
-                    line_start,
-                    text_version,
-                    style_epoch,
-                    tab_size,
-                    &view.surface.highlighter,
-                    &decorations,
-                    &view.surface.code_lenses,
-                    &highlight_theme,
-                    &font,
-                    font_size,
-                    foreground,
-                    muted_foreground,
-                    diagnostic_colors,
-                    window,
-                );
-                if let Some(cached) = view.surface.cache.get(cursor_line) {
-                    let cursor_x = cached.x_for_source_offset(cursor.saturating_sub(line_start));
-                    let usable_w =
-                        (text_bounds.size.width - TEXT_PADDING_LEFT - TEXT_PADDING_RIGHT)
-                            .max(px(1.));
-                    let view_left = -view.surface.scroll.x;
-                    if cursor_x < view_left {
-                        view.surface.scroll.x = -cursor_x;
-                    } else if cursor_x + view.surface.cell_width > view_left + usable_w {
-                        view.surface.scroll.x =
-                            -(cursor_x + view.surface.cell_width - usable_w).max(px(0.));
-                    }
-                }
-            }
-
-            view.surface.clamp_scroll(text_bounds.size);
-
-            // Step 2: Determine visible display-row window from the final scroll offset.
-            let total_display_rows = view.surface.projection.display_row_count().max(1);
-            let line_h_f = f32::from(line_height).max(1.);
-            let viewport_top = (-view.surface.scroll.y).max(px(0.));
-            let viewport_bottom = viewport_top + text_bounds.size.height;
-            let first_display = ((f32::from(viewport_top) / line_h_f).floor() as usize)
-                .min(total_display_rows - 1);
-            let last_display_excl = (((f32::from(viewport_bottom) / line_h_f).ceil() as usize)
-                + 1)
-            .min(total_display_rows);
-
-            let visible_lines = view
-                .surface
-                .projection
-                .visible_lines(first_display..last_display_excl);
-
-            if let (Some(&first_l), Some(&last_l)) = (visible_lines.first(), visible_lines.last()) {
-                view.surface.visible_row_range = first_l..(last_l + 1);
-            } else {
-                view.surface.visible_row_range = 0..1;
-            }
-
-            // Step 3: Shape ONLY cache-missed visible lines and collect row geometry.
-            let style_epoch = (view.surface.style_epoch, view.surface.highlighter.epoch);
             let mut shaped_count = 0usize;
             let mut cache_hits = 0usize;
             let mut annotation_checks = 0usize;
-
-            let mut rows = Vec::with_capacity(visible_lines.len());
-            #[cfg(test)]
-            let mut body_rows_telemetry = Vec::with_capacity(visible_lines.len());
-            #[cfg(test)]
-            let mut gutter_rows_telemetry = Vec::with_capacity(visible_lines.len());
-            let mut max_gutter_label_width = px(0.);
-            let mut selection_quads: Vec<(Bounds<Pixels>, Hsla)> = Vec::new();
-            let mut indent_guides: Vec<Bounds<Pixels>> = Vec::new();
-            let mut lens_hitboxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
-            let mut current_row_y = None;
-
-            let origin_y = text_bounds.top() + view.surface.scroll.y;
-            let text_origin_x = text_bounds.left() + TEXT_PADDING_LEFT + view.surface.scroll.x;
-            let indent_px = view.surface.cell_width * tab_size as f32;
-
-            for &line in &visible_lines {
-                let line_start = buffer.line_start(line);
-                let line_str = buffer.line_str(line);
-                let line_end = line_start + line_str.len();
+            let mut measure = |surface: &mut super::SurfaceState, line: usize| {
+                if surface.cache.measured(line).is_some() {
+                    return false;
+                }
                 let decorations = LineDecorations {
-                    semantic_tokens: &view.surface.semantic_tokens,
-                    diagnostics: &view.surface.diagnostics,
-                    inline_hints: &view.surface.inline_hints,
+                    semantic_tokens: &surface.semantic_tokens,
+                    diagnostics: &surface.diagnostics,
+                    inline_hints: &surface.inline_hints,
                 };
-                let (hit, checks) = view.surface.cache.ensure_line(
+                let (hit, checks) = surface.cache.ensure_line(
                     line,
-                    line_str,
-                    line_start,
+                    buffer.line_str(line),
+                    buffer.line_start(line),
                     text_version,
-                    style_epoch,
+                    (surface.style_epoch, surface.highlighter.epoch),
                     tab_size,
-                    &view.surface.highlighter,
+                    &surface.highlighter,
                     &decorations,
-                    &view.surface.code_lenses,
+                    &surface.code_lenses,
                     &highlight_theme,
                     &font,
                     font_size,
@@ -387,12 +310,94 @@ impl Element for SourceSurfaceElement {
                     window,
                 );
                 annotation_checks += checks;
-                if hit {
-                    cache_hits += 1;
-                } else {
-                    shaped_count += 1;
-                }
+                cache_hits += usize::from(hit);
+                shaped_count += usize::from(!hit);
+                let wraps = surface.cache.get(line).unwrap().wrap_count();
+                surface.projection.set_wrap_count(line, wraps)
+            };
 
+            if let Some((at, old_row)) = resize_anchor {
+                measure(&mut view.surface, buffer.line_of(at));
+                let new_row = view.surface.display_position(buffer, at, tab_size).0;
+                view.surface.scroll.y += line_height * (old_row as f32 - new_row as f32);
+            }
+
+            // Resolve the caret's visual row before jumping, even for a single
+            // source line taller than the entire viewport.
+            let cursor_local = cursor - buffer.line_start(cursor_line);
+            let reveal_subrow = reveal.then(|| {
+                measure(&mut view.surface, cursor_line);
+                let cached = view.surface.cache.get(cursor_line).unwrap();
+                let (subrow, cursor_x) = cached.position(cursor_local);
+                if wrap_width.is_none() {
+                    let view_left = -view.surface.scroll.x;
+                    if cursor_x < view_left {
+                        view.surface.scroll.x = -cursor_x;
+                    } else if cursor_x + view.surface.cell_width > view_left + usable_w {
+                        view.surface.scroll.x =
+                            -(cursor_x + view.surface.cell_width - usable_w).max(px(0.));
+                    }
+                }
+                subrow
+            });
+
+            // Correct estimates in this frame, before positioning any text or
+            // gutter labels. A shorter line may expose more lines at the bottom.
+            let (first_display, last_display_excl, visible_lines) = loop {
+                if let Some(subrow) = reveal_subrow {
+                    let row = view.surface.projection.line_to_display_row(cursor_line) + subrow;
+                    let top = line_height * row as f32;
+                    let margin = (line_height * 3.)
+                        .min((inner_height - line_height).max(px(0.)) * 0.5);
+                    let view_top = -view.surface.scroll.y;
+                    if top < view_top + margin {
+                        view.surface.scroll.y = -(top - margin);
+                    } else if top + line_height > view_top + inner_height - margin {
+                        view.surface.scroll.y = -(top + line_height + margin - inner_height);
+                    }
+                }
+                view.surface.clamp_scroll(text_bounds.size);
+                let total = view.surface.projection.display_row_count().max(1);
+                let top = -view.surface.scroll.y;
+                let first = ((top / line_height).floor() as usize).min(total - 1);
+                let end = (((top + inner_height) / line_height).ceil() as usize + 1).min(total);
+                let lines = view.surface.projection.visible_lines(first..end);
+                let mut changed = false;
+                for &line in &lines {
+                    if view.surface.projection.line_block_start(line) >= end {
+                        break;
+                    }
+                    changed |= measure(&mut view.surface, line);
+                }
+                if !changed {
+                    break (first, end, lines);
+                }
+            };
+
+            if let (Some(&first_l), Some(&last_l)) = (visible_lines.first(), visible_lines.last()) {
+                view.surface.visible_row_range = first_l..(last_l + 1);
+            } else {
+                view.surface.visible_row_range = 0..1;
+            }
+
+            // Collect geometry from the same layouts used for row projection.
+            let mut rows = Vec::with_capacity(visible_lines.len());
+            #[cfg(test)]
+            let mut body_rows_telemetry = Vec::with_capacity(visible_lines.len());
+            #[cfg(test)]
+            let mut gutter_rows_telemetry = Vec::with_capacity(visible_lines.len());
+            let mut max_gutter_label_width = px(0.);
+            let mut selection_quads: Vec<(Bounds<Pixels>, Hsla)> = Vec::new();
+            let mut indent_guides: Vec<Bounds<Pixels>> = Vec::new();
+            let mut lens_hitboxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
+
+            let origin_y = text_bounds.top() + view.surface.scroll.y;
+            let text_origin_x = text_bounds.left() + TEXT_PADDING_LEFT + view.surface.scroll.x;
+            let indent_px = view.surface.cell_width * tab_size as f32;
+
+            for &line in &visible_lines {
+                let line_start = buffer.line_start(line);
+                let line_end = buffer.line_end(line);
                 let display_row = view.surface.projection.line_to_display_row(line);
                 let has_lens = view.surface.projection.has_lens_row(line);
                 let lens_row = has_lens.then(|| display_row.saturating_sub(1));
@@ -400,10 +405,6 @@ impl Element for SourceSurfaceElement {
                 let lens_y = lens_row.map(|r| origin_y + line_height * r as f32);
 
                 let is_current = line == cursor_line;
-                if is_current && view.diff_side().is_none() {
-                    current_row_y = Some(y);
-                }
-
                 let gutter_number = if is_current {
                     line + 1
                 } else {
@@ -438,12 +439,16 @@ impl Element for SourceSurfaceElement {
                 };
                 max_gutter_label_width = max_gutter_label_width.max(gutter_shaped.width);
 
-                if let Some(cached) = view.surface.cache.get(line) {
+                let (body_shaped, lens_shaped) = {
+                    let cached = view.surface.cache.measured(line).expect("visible layout");
                     // Indent guides
                     if indent_px > px(0.) && cached.indent_cols >= tab_size {
                         let levels = cached.indent_cols / tab_size;
                         for level in 1..=levels {
                             let gx = text_origin_x + indent_px * (level - 1) as f32;
+                            if gx >= text_bounds.right() {
+                                break;
+                            }
                             indent_guides.push(Bounds::new(
                                 point(gx, y),
                                 size(px(1.), line_height),
@@ -465,53 +470,31 @@ impl Element for SourceSurfaceElement {
                         }
                     }
 
-                    // Range highlights: search, document highlights, selections
-                    push_range_quads(
-                        &view.surface.search_ranges,
-                        line_start,
-                        line_end,
-                        text_origin_x,
-                        y,
-                        line_height,
-                        view.surface.cell_width,
-                        cached,
-                        search_color,
-                        &mut selection_quads,
-                    );
-                    push_range_quads(
-                        &view.surface.document_highlights,
-                        line_start,
-                        line_end,
-                        text_origin_x,
-                        y,
-                        line_height,
-                        view.surface.cell_width,
-                        cached,
-                        doc_highlight_color,
-                        &mut selection_quads,
-                    );
-                    push_range_quads(
-                        &view.surface.selections,
-                        line_start,
-                        line_end,
-                        text_origin_x,
-                        y,
-                        line_height,
-                        view.surface.cell_width,
-                        cached,
-                        selection_color,
-                        &mut selection_quads,
-                    );
-                }
-
-                let (body_shaped, lens_shaped) = if let Some(cached) = view.surface.cache.get(line)
-                {
+                    let visible_rows = first_display.saturating_sub(display_row)
+                        ..last_display_excl.saturating_sub(display_row);
+                    for (ranges, color) in [
+                        (&view.surface.search_ranges, search_color),
+                        (&view.surface.document_highlights, doc_highlight_color),
+                        (&view.surface.selections, selection_color),
+                    ] {
+                        push_range_quads(
+                            ranges,
+                            line_start,
+                            line_end,
+                            visible_rows.clone(),
+                            text_origin_x,
+                            y,
+                            line_height,
+                            view.surface.cell_width,
+                            cached,
+                            color,
+                            &mut selection_quads,
+                        );
+                    }
                     (
                         cached.shaped.clone(),
                         cached.lens.as_ref().map(|l| l.shaped.clone()),
                     )
-                } else {
-                    (ShapedLine::default(), None)
                 };
 
                 #[cfg(test)]
@@ -530,28 +513,26 @@ impl Element for SourceSurfaceElement {
                 });
             }
 
-            // Re-clamp horizontal scroll now that visible lines have updated max_seen_width.
-            view.surface.clamp_scroll(text_bounds.size);
-
-            // Step 4: Cursor geometry and IME preedit.
-            let cursor_display_row = view.surface.projection.line_to_display_row(cursor_line);
-            let cursor_y = origin_y + line_height * cursor_display_row as f32;
-            let cursor_line_start = buffer.line_start(cursor_line);
-            let cursor_line_end = buffer.line_end(cursor_line);
-            let cursor_local = cursor.saturating_sub(cursor_line_start);
-            let next_offset = next(&buffer.text, cursor).min(cursor_line_end);
-            let (cursor_x, char_width) = if let Some(cached) = view.surface.cache.get(cursor_line) {
-                let x = cached.x_for_source_offset(cursor_local);
-                let next_local = next_offset.saturating_sub(cursor_line_start);
-                let w = if next_local > cursor_local {
-                    (cached.x_for_source_offset(next_local) - x).max(view.surface.cell_width)
+            // Cursor geometry and IME preedit share the wrapped text origin.
+            let next_offset = next(&buffer.text, cursor).min(buffer.line_end(cursor_line));
+            let (subrow, cursor_x, char_width) =
+                if let Some(cached) = view.surface.cache.measured(cursor_line) {
+                    let (row, x) = cached.position(cursor_local);
+                    let next_local = next_offset - buffer.line_start(cursor_line);
+                    let (next_row, next_x) = cached.position(next_local);
+                    let right = if next_row == row {
+                        next_x
+                    } else {
+                        cached.row_width(row)
+                    };
+                    let width = (right - x).max(view.surface.cell_width);
+                    (row, text_origin_x + x, width)
                 } else {
-                    view.surface.cell_width
+                    (0, text_origin_x, view.surface.cell_width)
                 };
-                (text_origin_x + x, w)
-            } else {
-                (text_origin_x, view.surface.cell_width)
-            };
+            let cursor_display_row = view.surface.projection.line_to_display_row(cursor_line) + subrow;
+            let cursor_y = origin_y + line_height * cursor_display_row as f32;
+            let current_row_y = view.diff_side().is_none().then_some(cursor_y);
 
             let cursor_is_block = !mode.is_insert()
                 || matches!(mode, Mode::Replace | Mode::VirtualReplace);
@@ -909,11 +890,12 @@ impl Element for SourceSurfaceElement {
                         cx,
                     );
                     let change = row.git_change;
+                    let height = row.body_shaped.size(prepaint.line_height).height;
                     if change.branch {
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(branch_x, row.y),
-                                size(GUTTER_CHANGE_BAR_WIDTH, prepaint.line_height),
+                                size(GUTTER_CHANGE_BAR_WIDTH, height),
                             ),
                             branch_change_color,
                         ));
@@ -930,7 +912,7 @@ impl Element for SourceSurfaceElement {
                         if change.branch_deleted_below {
                             window.paint_quad(fill(
                                 Bounds::new(
-                                    point(branch_x, row.y + prepaint.line_height - delete_tick_h),
+                                    point(branch_x, row.y + height - delete_tick_h),
                                     size(GUTTER_CHANGE_BAR_WIDTH, delete_tick_h),
                                 ),
                                 branch_change_color,
@@ -941,7 +923,7 @@ impl Element for SourceSurfaceElement {
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(uncommitted_x, row.y),
-                                size(GUTTER_CHANGE_BAR_WIDTH, prepaint.line_height),
+                                size(GUTTER_CHANGE_BAR_WIDTH, height),
                             ),
                             uncommitted_change_color,
                         ));
@@ -960,7 +942,7 @@ impl Element for SourceSurfaceElement {
                                 Bounds::new(
                                     point(
                                         uncommitted_x,
-                                        row.y + prepaint.line_height - delete_tick_h,
+                                        row.y + height - delete_tick_h,
                                     ),
                                     size(GUTTER_CHANGE_BAR_WIDTH, delete_tick_h),
                                 ),
@@ -1049,6 +1031,7 @@ fn push_range_quads(
     ranges: &[Range<usize>],
     line_start: usize,
     line_end: usize,
+    visible_rows: Range<usize>,
     text_origin_x: Pixels,
     y: Pixels,
     line_height: Pixels,
@@ -1069,13 +1052,22 @@ fn push_range_quads(
         let e = range.end.min(line_end);
         let covers_newline = range.end > line_end;
         if s < e || covers_newline {
-            let x1 = text_origin_x + cached.x_for_source_offset(s - line_start);
-            let mut x2 = text_origin_x + cached.x_for_source_offset(e - line_start);
-            if covers_newline {
-                x2 += cell_width;
-            }
-            if x2 > x1 {
-                out.push((Bounds::new(point(x1, y), size(x2 - x1, line_height)), color));
+            let (first, start_x) = cached.position(s - line_start);
+            let (last, end_x) = cached.position(e - line_start);
+            for row in first.max(visible_rows.start)..(last + 1).min(visible_rows.end) {
+                let x1 = if row == first { start_x } else { px(0.) };
+                let mut x2 = if row == last {
+                    end_x
+                } else {
+                    cached.row_width(row)
+                };
+                if covers_newline && row == last {
+                    x2 += cell_width;
+                }
+                if x2 > x1 {
+                    let origin = point(text_origin_x + x1, y + line_height * row as f32);
+                    out.push((Bounds::new(origin, size(x2 - x1, line_height)), color));
+                }
             }
         }
     }
