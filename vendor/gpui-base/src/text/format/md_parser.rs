@@ -3513,7 +3513,8 @@ fn parse_table_delimiter_row(line: &str) -> Option<Vec<AlignKind>> {
         }
         let left = cell.starts_with(':');
         let right = cell.ends_with(':');
-        let dashes = &cell[usize::from(left)..cell.len() - usize::from(right)];
+        // A streamed cell can be just `:`, so the two alignment markers overlap.
+        let dashes = cell.get(usize::from(left)..cell.len() - usize::from(right))?;
         if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
             return None;
         }

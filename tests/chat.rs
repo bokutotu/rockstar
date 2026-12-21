@@ -266,6 +266,43 @@ fn long_chat_virtualizes_and_navigates(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn streamed_reply_keeps_rendering_after_split_table_delimiter(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("chat-stream-table");
+    let (hooks, backends) = hooks_with_chats(vec![vec![]]);
+    let window = common::open_app(&ws.dir, hooks, cx);
+    common::run_command(window, "pi", cx);
+    let events = backends.lock().unwrap()[0].events.clone();
+    events.try_send(AgentEvent::AssistantStarted).unwrap();
+
+    for (chunk, expected) in [
+        ("| Organization | ASR |\n", "| Organization | ASR |"),
+        ("|---|:", "| Organization | ASR | |---|:"),
+        ("---:|\n", "Organization ASR"),
+        ("| A社 | Yes |\n", "Organization ASR\nA社 Yes"),
+        ("\n**回答の末尾**", "Organization ASR\nA社 Yes\n\n回答の末尾"),
+    ] {
+        events
+            .try_send(AgentEvent::AssistantTextDelta(chunk.into()))
+            .unwrap();
+        // Parse each prefix before the next delta can be coalesced with it.
+        common::settle(window, cx);
+
+        // Copy from the rendered TextView, not `yy` (the raw session Markdown).
+        let copied = cx
+            .update_window(window, |_, window, cx| {
+                let message = ("message", 0usize);
+                let height = window.find(message).bounds().size.height;
+                window.click_at(message, point(px(36.), height - px(6.)), cx);
+                window.press("ctrl-a", cx);
+                window.press("ctrl-c", cx);
+                cx.read_from_clipboard().and_then(|item| item.text())
+            })
+            .unwrap();
+        assert_eq!(copied.as_deref(), Some(expected), "after {chunk:?}");
+    }
+}
+
+#[gpui_kit::test]
 fn streaming_and_history_updates_respect_follow_state(cx: &mut TestAppContext) {
     let ws = common::TempWorkspace::new("chat-stream");
     let initial = 100;
