@@ -228,7 +228,8 @@ impl FileView {
         let large = target.kind == SelectionKind::Line
             || target.ranges.len() > 1
             || target.ranges.iter().any(|r| text[r.clone()].contains('\n'));
-        if matches!(register, Some('+' | '*')) {
+        let unnamed_yank = yank && matches!(register, None | Some('"'));
+        if unnamed_yank || matches!(register, Some('+' | '*')) {
             let metadata = match &value {
                 RegisterValue::Line(_) => "rockstar-linewise".into(),
                 RegisterValue::Block { width, .. } => format!("rockstar-blockwise:{width}"),

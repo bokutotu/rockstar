@@ -136,7 +136,7 @@ fn screen_motions_skip_code_lens_and_yank_across_a_soft_break(cx: &mut TestAppCo
     let selection_end = ui::file_cursor(window, cx);
     assert_eq!(selection_end.top(), head.top() + head.size.height * 2.);
     assert_eq!(selection_end.left(), head.left());
-    ui::input(window, "\"+y", cx);
+    ui::input(window, "y", cx);
     let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
     assert_eq!(copied.as_deref(), Some("aa"));
 

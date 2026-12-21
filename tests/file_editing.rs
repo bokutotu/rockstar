@@ -66,6 +66,26 @@ fn opens_edits_searches_and_saves_file_through_headless_app(cx: &mut TestAppCont
     );
 }
 
+#[gpui_kit::test]
+fn yanks_replace_the_clipboard_but_deletes_leave_it_intact(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("file-yank");
+    ws.write("notes.txt", "選択範囲\n次の行\n削除する行\n");
+    let window = common::open_app(&ws.dir, HeadlessHooks::default(), cx);
+    common::input(window, "\\ff", cx);
+    common::press(window, "enter", cx);
+
+    for (keys, expected) in [
+        ("vly", "選択"),
+        ("yy", "選択範囲\n"),
+        ("jyy", "次の行\n"),
+        ("jdd", "次の行\n"),
+    ] {
+        common::input(window, keys, cx);
+        let text = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(text.as_deref(), Some(expected), "after {keys}");
+    }
+}
+
 fn first_line_column(status: &str) -> usize {
     status
         .strip_prefix("NORMAL · 1:")

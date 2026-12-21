@@ -49,7 +49,7 @@ fn activation_reload_hidden_tree_selection_and_diff_stage_unstage_work(cx: &mut 
     cx.background_executor
         .advance_clock(Duration::from_millis(100));
     common::settle(window, cx);
-    common::input(window, "\"+yy", cx);
+    common::input(window, "yy", cx);
     cx.update(|cx| {
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
@@ -138,7 +138,7 @@ fn diff_yank_paste_undo_and_save_survive_tree_navigation(cx: &mut TestAppContext
     // Copy across an alignment spacer: no line numbers, expanded tabs or fake lines.
     common::input(window, "sl", cx);
     common::press(window, "tab", cx);
-    common::input(window, "2G\"+2yy", cx);
+    common::input(window, "2G2yy", cx);
     assert_clipboard(cx, "old\ttext\nlast\n");
     common::input(window, "dd", cx);
     common::press(window, "tab", cx);
@@ -162,7 +162,7 @@ fn diff_yank_paste_undo_and_save_survive_tree_navigation(cx: &mut TestAppContext
 
     // The ordinary editor and diff share a single buffer and undo history.
     common::press(window, "ctrl-n", cx);
-    common::input(window, "gg\"+yy", cx);
+    common::input(window, "ggyy", cx);
     assert_clipboard(cx, "first変更\n");
     common::press(window, "ctrl-p", cx);
     common::input(window, "shrj", cx);
@@ -180,7 +180,7 @@ fn diff_yank_paste_undo_and_save_survive_tree_navigation(cx: &mut TestAppContext
     common::run_command(window, "w", cx);
     assert_eq!(ws.read("a.txt"), "first変更\r\nnew\r\nextra\r\nlast\r\n");
     // The palette must restore the active editor, not the file tree.
-    common::input(window, "gg\"+yy", cx);
+    common::input(window, "ggyy", cx);
     assert_clipboard(cx, "first変更\n");
 }
 
@@ -231,7 +231,7 @@ fn diff_mouse_copy_and_paste_into_worktree_only(cx: &mut TestAppContext) {
     common::input(window, "dd", cx);
     common::press(window, "ctrl-v", cx);
     common::press(window, "escape", cx);
-    common::input(window, "\"+yy", cx);
+    common::input(window, "yy", cx);
     assert_clipboard(cx, "beforeafter\n");
     assert_eq!(ws.read("a.txt"), "beforeafter\n");
 }
