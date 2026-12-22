@@ -15,8 +15,10 @@ pub(crate) struct ChatSession {
     pub(crate) kind: AgentKind,
     pub(crate) number: usize,
     pub(super) messages: Vec<Message>,
+    /// Pi dispatches one prompt at a time. Its user echo confirms this row.
+    pub(super) pending_user: Option<usize>,
     pub(super) draft: SharedString,
-    /// Latest tool operation for the current response; never part of history.
+    /// Current tool or compaction activity; never part of history.
     pub(super) activity: Option<String>,
     pub(super) context_usage: Option<ContextUsage>,
     pub(super) commands: Sender<AgentCommand>,
@@ -82,7 +84,7 @@ impl ChatSession {
                 }
             }
             let _ = this.update_in(cx, |this, _, cx| {
-                this.set_activity(None, cx);
+                this.finish_prompt(cx);
                 this.set_context_usage(None, cx);
             });
         });
@@ -90,6 +92,7 @@ impl ChatSession {
             kind,
             number,
             messages,
+            pending_user: None,
             draft: "".into(),
             activity: None,
             context_usage: None,
@@ -150,9 +153,31 @@ impl ChatSession {
         cx.emit(ConversationChange::Append(message));
     }
 
+    fn finish_prompt(&mut self, cx: &mut Context<Self>) {
+        // An extension may handle a command without creating a user message.
+        if let Some(index) = self.pending_user.take() {
+            self.messages.remove(index);
+            cx.emit(ConversationChange::Remove(index));
+        }
+        self.set_activity(None, cx);
+    }
+
     fn apply_event(&mut self, event: AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            AgentEvent::UserMessage(text) => self.append(Message::User(text), cx),
+            AgentEvent::UserMessagePending(text) => {
+                self.pending_user = Some(self.messages.len());
+                self.append(Message::User(text), cx);
+            }
+            AgentEvent::UserMessage(text) => {
+                let message = Message::User(text);
+                if let Some(index) = self.pending_user.take() {
+                    // Use Pi's final text, which input hooks may have transformed.
+                    self.messages[index] = message.clone();
+                    cx.emit(ConversationChange::Replace(index, message));
+                } else {
+                    self.append(message, cx);
+                }
+            }
             AgentEvent::AssistantStarted => self.assistant = None,
             AgentEvent::AssistantTextDelta(text) => {
                 if text.is_empty() {
@@ -183,16 +208,22 @@ impl ChatSession {
                 }
             }
             AgentEvent::ToolActivity(text) => self.set_activity(Some(text), cx),
+            AgentEvent::CompactionStarted => {
+                self.set_activity(Some("Compacting context…".into()), cx)
+            }
+            AgentEvent::CompactionEnded => {
+                self.set_activity(None, cx);
+                self.set_context_usage(None, cx);
+            }
             AgentEvent::ContextUsageUpdated(usage) => self.set_context_usage(usage, cx),
-            AgentEvent::PromptFinished | AgentEvent::PromptCancelled => self.set_activity(None, cx),
+            AgentEvent::PromptFinished | AgentEvent::PromptCancelled => self.finish_prompt(cx),
             AgentEvent::PendingPromptsReturned(prompts) => {
                 let draft = restore_pending_prompts(&self.draft, &prompts);
                 self.set_draft(draft.into(), cx);
             }
             AgentEvent::Error(error) => {
-                self.set_activity(None, cx);
-                window
-                    .push_notification(Notification::error(error.to_string()), cx);
+                self.finish_prompt(cx);
+                window.push_notification(Notification::error(error.to_string()), cx);
             }
         }
     }

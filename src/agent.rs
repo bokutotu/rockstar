@@ -119,11 +119,14 @@ pub struct ContextUsage {
 
 #[derive(Debug)]
 pub enum AgentEvent {
+    UserMessagePending(String),
     UserMessage(String),
     AssistantStarted,
     AssistantTextDelta(String),
     AssistantFinished(String),
     ToolActivity(String),
+    CompactionStarted,
+    CompactionEnded,
     ContextUsageUpdated(Option<ContextUsage>),
     PromptFinished,
     PromptCancelled,

@@ -74,6 +74,19 @@ pub struct HeadlessHooks {
     pub list_sessions: HeadlessSessionLister,
 }
 
+impl HeadlessHooks {
+    /// Exercise the real Pi RPC client with a caller-supplied executable.
+    pub fn with_pi_executable(executable: PathBuf) -> Self {
+        Self {
+            connect: Arc::new(move |kind, cwd, start| {
+                anyhow::ensure!(kind == AgentKind::Pi, "expected a Pi chat");
+                pi::connect(cwd, std::process::Command::new(&executable), start)
+            }),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for HeadlessHooks {
     fn default() -> Self {
         Self {
@@ -163,7 +176,7 @@ fn connect_agent(
 ) -> Result<OpenedChat, AgentError> {
     let env = devshell.resolve();
     match kind {
-        AgentKind::Pi => pi::connect(cwd, &env, start),
+        AgentKind::Pi => pi::connect(cwd, env.command("pi")?, start),
         AgentKind::Agy => agy::connect(cwd, &env, start),
         AgentKind::Codex => codex::connect(cwd, &env, start),
     }

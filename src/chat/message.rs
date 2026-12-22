@@ -52,17 +52,19 @@ impl ChatMessage {
         &self,
         index: usize,
         current: bool,
+        pending: bool,
         on_link: LinkHandler,
         cx: &App,
     ) -> impl IntoElement + use<> {
         let (label, color) = if self.is_user {
-            ("You", rgb(0x2563eb))
+            (if pending { "You · Pending" } else { "You" }, rgb(0x2563eb))
         } else {
             ("Assistant", rgb(0x0f766e))
         };
         div()
             .id(("message", index))
             .role(Role::Article)
+            .aria_label(label)
             .w_full()
             .flex_shrink_0()
             .flex()

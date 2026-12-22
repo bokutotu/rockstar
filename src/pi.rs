@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     path::Path,
-    process::Stdio,
+    process::{Command, Stdio},
     sync::mpsc,
     thread,
 };
@@ -58,6 +58,7 @@ enum PiIncomingRecord {
         #[serde(default)]
         args: Value,
     },
+    CompactionStart,
     CompactionEnd,
     ExtensionUiRequest(ExtensionUiRequest),
     ExtensionError {
@@ -289,10 +290,9 @@ enum Incoming {
 
 pub(crate) fn connect(
     cwd: &Path,
-    env: &crate::devshell::ResolutionOutcome,
+    mut command: Command,
     start: ChatStart,
 ) -> Result<OpenedChat, AgentError> {
-    let mut command = env.command("pi")?;
     command
         .args(["--mode", "rpc"])
         .current_dir(cwd)
@@ -446,6 +446,11 @@ impl PiCodingAgent {
                         && self.cancelling.is_none()
                         && let Some(prompt) = self.queued.pop_front()
                     {
+                        // Pi can spend minutes compacting before it echoes the user message.
+                        let pending = AgentEvent::UserMessagePending(prompt.text.clone());
+                        if backend.events.try_send(pending).is_err() {
+                            return Ok(());
+                        }
                         let (record, request) = self.prepare_prompt(prompt);
                         self.write_record(&record)?;
                         self.active = Some(request);
@@ -790,7 +795,8 @@ fn decode_event(record: &PiIncomingRecord) -> Option<AgentEvent> {
         PiIncomingRecord::ToolExecutionStart { tool_name, args } => {
             Some(AgentEvent::ToolActivity(tool_activity(tool_name, args)))
         }
-        PiIncomingRecord::CompactionEnd => Some(AgentEvent::ContextUsageUpdated(None)),
+        PiIncomingRecord::CompactionStart => Some(AgentEvent::CompactionStarted),
+        PiIncomingRecord::CompactionEnd => Some(AgentEvent::CompactionEnded),
         _ => None,
     }
 }

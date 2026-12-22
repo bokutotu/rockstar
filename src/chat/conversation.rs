@@ -33,6 +33,7 @@ struct MessageEntry {
 
 /// Markdown rendering and scroll state belong to a pane, not to the session.
 pub(super) struct ConversationView {
+    session: Entity<ChatSession>,
     messages: Vec<MessageEntry>,
     doc_indices: HashMap<EntityId, usize>,
     list: ListState,
@@ -118,8 +119,11 @@ impl ConversationView {
                 ConversationChange::Replace(index, message) => {
                     let (Message::User(text) | Message::Assistant(text)) = message;
                     this.messages[*index].message.set_text(text, cx);
-                    // Identical text is a no-op; actual changes notify via the document observer.
-                    list_mutated = false;
+                    // An identical user echo still changes the pending label.
+                    list_mutated = matches!(message, Message::User(_));
+                    if list_mutated {
+                        this.list.remeasure_items(*index..*index + 1);
+                    }
                 }
                 ConversationChange::Remove(index) => {
                     let removed = this.messages.remove(*index);
@@ -156,6 +160,7 @@ impl ConversationView {
         })
         .detach();
         Self {
+            session: session.clone(),
             messages,
             doc_indices,
             list,
@@ -322,6 +327,7 @@ impl Render for ConversationView {
                         .child(entry.message.view(
                             index,
                             current == Some(index),
+                            conversation.session.read(cx).pending_user == Some(index),
                             on_link.clone(),
                             cx,
                         ))
