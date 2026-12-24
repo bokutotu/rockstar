@@ -704,7 +704,7 @@ impl Render for FileTree {
                                         this.open(index, cx);
                                     }))
                                     .child(div().w(px(10.)).flex_shrink_0().child(icon))
-                                    .child(icons::view(path, this.expanded.contains(path)))
+                                    .child(icons::view(path, this.expanded.contains(path), cx))
                                     .child(div().flex_1().min_w_0().truncate()
                                         .when(changes.uncommitted, |name| name.text_color(cx.theme().warning))
                                         .when(changes.branch && !changes.uncommitted, |name| name.text_color(cx.theme().info))

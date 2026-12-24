@@ -19,6 +19,40 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 #[gpui_kit::test]
+fn file_tree_shows_folder_and_file_type_icons(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("file-icons");
+    ws.write("src/main.rs", "");
+    ws.write("src/script.py", "");
+    ws.write("Dockerfile", "");
+    let window = common::open_app(&ws.dir, HeadlessHooks::default(), cx);
+
+    common::input(window, "\\fe", cx);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find_by_label("Source folder").visible());
+    })
+    .unwrap();
+    common::press(window, "enter", cx);
+    cx.update_window(window, |_, window, _| {
+        let icons = window.find_all_by_role(Role::Image);
+        for (path, label) in [
+            ("src/", "Source folder (open)"),
+            ("src/main.rs", "Rust"),
+            ("src/script.py", "Python"),
+            ("Dockerfile", "Docker"),
+        ] {
+            let row = window.find_by_label(path);
+            assert!(
+                icons.iter().any(|icon| icon.visible()
+                    && icon.label() == Some(label)
+                    && row.bounds().contains(&icon.bounds().center())),
+                "expected a visible {label} icon on the {path} row"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn activation_reload_hidden_tree_selection_and_diff_stage_unstage_work(cx: &mut TestAppContext) {
     let ws = common::TempWorkspace::new("watchers-diff");
     git(&ws.dir, &["init", "-b", "main"]);

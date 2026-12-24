@@ -1,4 +1,11 @@
-# Local dependency patches
+# Vendored dependencies
+
+## Material Icon Theme 5.41.0
+
+Source: [material-icon-theme@5.41.0](https://registry.npmjs.org/material-icon-theme/-/material-icon-theme-5.41.0.tgz)
+([MIT](material-icon-theme/LICENSE)). Keep `icons/`, `dist/material-icons.json` and
+`LICENSE` together, unchanged from the npm archive. `build.rs` embeds the SVGs and
+license and generates the file tree's lookup tables without Node.js or network access.
 
 ## latex-rust 3.0.1
 
