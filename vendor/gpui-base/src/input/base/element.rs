@@ -3288,11 +3288,13 @@ impl<M: InputModeKind> Element for TextElement<M> {
         let bounds = prepaint.bounds;
         let text_align = prepaint.last_layout.text_align;
 
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.state.clone()),
-            cx,
-        );
+        if focused && !self.state.read(cx).direct_input {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.state.clone()),
+                cx,
+            );
+        }
 
         // Paint multi line text
         let line_height = window.line_height();

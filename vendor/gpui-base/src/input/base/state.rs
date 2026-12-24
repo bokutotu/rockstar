@@ -486,6 +486,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(crate) readonly: bool,
     pub(crate) text_align: TextAlign,
     pub(super) masked: bool,
+    pub(super) direct_input: bool,
     pub(super) clean_on_escape: bool,
     pub(super) submit_on_enter: bool,
     /// Overrides for [`Self::text_input_configuration`].
@@ -977,6 +978,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             readonly: false,
             text_align: TextAlign::Left,
             masked: false,
+            direct_input: false,
             clean_on_escape: false,
             submit_on_enter: false,
             input_action: None,
@@ -12019,6 +12021,13 @@ impl InputBaseState<crate::input::InputMode> {
     /// ```
     pub fn step_by(mut self, f: impl Fn(f64, StepAction, &mut App) -> f64 + 'static) -> Self {
         self.number_step = Some(NumberStep::by_value(f));
+        self
+    }
+
+    /// Let the host handle printable keys without registering for native text
+    /// input or IME composition. Editing actions such as paste stay enabled.
+    pub fn direct_input(mut self, direct: bool) -> Self {
+        self.direct_input = direct;
         self
     }
 

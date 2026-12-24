@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Task,
-    WeakEntity, Window,
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window,
     component::{
         ActiveTheme as _, WindowExt as _,
         dialog::DialogEntrance,
@@ -19,6 +19,7 @@ use crate::{
     agent::AgentKind,
     diff::{DiffRequest, IndexAction, LocalFilter},
     input_shortcuts,
+    keymap::Key,
     mode::Mode,
     workspace::{WipeMode, WorkspaceWindow},
 };
@@ -112,7 +113,11 @@ impl CommandPaletteView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Command…"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .direct_input(true)
+                .placeholder("Command…")
+        });
         cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             // Our own replacements emit Change too; keep the cycle only while
             // the input still equals the candidate we just selected.
@@ -135,19 +140,16 @@ impl CommandPaletteView {
         }
     }
 
-    fn complete(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn complete(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.input.read(cx);
         let command = input.value();
-        if input.is_composing() {
-            return false;
-        }
         let argument = wsnew_argument(&command);
         let selection = input.selected_range();
         let before_closing_quote = argument.is_some_and(|argument| argument.starts_with('"'))
             && command.trim_end().ends_with('"')
             && input.cursor() + 1 == command.trim_end().len();
         if !selection.is_empty() || (input.cursor() != command.len() && !before_closing_quote) {
-            return true;
+            return;
         }
         if let Some(completion) = &mut self.completion
             && completion.current() == command.as_ref()
@@ -155,7 +157,7 @@ impl CommandPaletteView {
         {
             completion.advance(forward);
             self.apply_completion(window, cx);
-            return true;
+            return;
         }
 
         self.completion = None;
@@ -164,13 +166,13 @@ impl CommandPaletteView {
         if argument.is_none() {
             self.completion = Completion::start(command_candidates(&command), forward);
             self.apply_completion(window, cx);
-            return true;
+            return;
         }
 
         // A unique path candidate already ends in '/', so the next request
         // searches inside it instead of cycling over that candidate forever.
         let Some(workspace) = self.workspace.upgrade() else {
-            return true;
+            return;
         };
         let root = workspace.read(cx).active_root().to_owned();
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -184,7 +186,6 @@ impl CommandPaletteView {
                 let input = this.input.read(cx);
                 if *cx.global::<Mode>() != Mode::CommandPalette
                     || !input.focus_handle(cx).is_focused(window)
-                    || input.is_composing()
                     || input.value() != command
                     || input.selected_range() != selection
                 {
@@ -202,7 +203,6 @@ impl CommandPaletteView {
                 }
             });
         }));
-        true
     }
 
     fn apply_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -433,20 +433,25 @@ impl Render for CommandPaletteView {
             .flex()
             .flex_col()
             .gap_2()
-            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                if !this.input.read(cx).is_composing() && this.complete(true, window, cx) {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if let Some(ch) = Key::from_keystroke(&event.keystroke).plain_char()
+                    && !ch.is_control()
+                {
+                    this.input.update(cx, |input, cx| {
+                        input.replace_text_in_range(None, &ch.to_string(), window, cx);
+                    });
                     cx.stop_propagation();
                 }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                this.complete(true, window, cx);
+                cx.stop_propagation();
             }))
             .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
-                if !this.input.read(cx).is_composing() && this.complete(false, window, cx) {
-                    cx.stop_propagation();
-                }
+                this.complete(false, window, cx);
+                cx.stop_propagation();
             }))
             .capture_action(cx.listener(|this, action: &Enter, window, cx| {
-                if this.input.read(cx).is_composing() {
-                    return;
-                }
                 if !action.secondary {
                     this.confirm(window, cx);
                 }
