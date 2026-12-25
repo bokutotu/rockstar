@@ -53,6 +53,60 @@ fn file_tree_shows_folder_and_file_type_icons(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn file_tree_shows_only_tracked_hidden_paths(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("hidden-paths");
+    git_fast(&ws.dir, &["init", "-q", "-b", "main"]);
+    ws.write(".gitignore", "ignored.txt\nci.yml\n");
+    git_fast(&ws.dir, &["add", ".gitignore"]);
+    git_fast(&ws.dir, &["commit", "-q", "-m", "init"]);
+    ws.write("notes.txt", "");
+    ws.write("ignored.txt", "");
+    ws.write(".env", "");
+    ws.write(".github/workflows/local.yml", "");
+    let workflow = ".github/workflows/ci.yml";
+    ws.write(workflow, "");
+    let window = common::open_app(&ws.dir, HeadlessHooks::default(), cx);
+    let assert_tree = |expected: &[&str], cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| {
+            let rows = window.find_all_by_role(Role::TreeItem);
+            let paths: Vec<_> = rows.iter().filter_map(|row| row.label()).collect();
+            assert_eq!(paths, expected);
+        })
+        .unwrap();
+    };
+
+    common::input(window, "\\fe", cx);
+    assert_tree(&[".gitignore", "notes.txt"], cx);
+
+    // Headless windows disable OS watches, so request a refresh after index changes.
+    git_fast(&ws.dir, &["add", "-f", workflow]);
+    common::input(window, "r", cx);
+    assert_tree(&[".github/", ".gitignore", "notes.txt"], cx);
+    common::input(window, "kljl", cx);
+    assert_tree(
+        &[
+            ".github/",
+            ".github/workflows/",
+            workflow,
+            ".gitignore",
+            "notes.txt",
+        ],
+        cx,
+    );
+
+    fs::remove_file(ws.dir.join(workflow)).unwrap();
+    common::input(window, "r", cx);
+    assert_tree(&[".gitignore", "notes.txt"], cx);
+    ws.write(workflow, "");
+    common::input(window, "r", cx);
+    assert_tree(&[".github/", ".gitignore", "notes.txt"], cx);
+
+    git_fast(&ws.dir, &["rm", "--cached", "-q", workflow]);
+    common::input(window, "r", cx);
+    assert_tree(&[".gitignore", "notes.txt"], cx);
+}
+
+#[gpui_kit::test]
 fn activation_reload_hidden_tree_selection_and_diff_stage_unstage_work(cx: &mut TestAppContext) {
     let ws = common::TempWorkspace::new("watchers-diff");
     git(&ws.dir, &["init", "-b", "main"]);

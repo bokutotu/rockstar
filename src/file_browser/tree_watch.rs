@@ -7,10 +7,48 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const MAX_ENTRIES: usize = 50_000;
+
 pub(super) struct TreeSnapshot {
     pub paths: Vec<String>,
     pub watch_directories: HashSet<PathBuf>,
     pub git: super::git_status::GitStatus,
+}
+
+impl TreeSnapshot {
+    // Add only indexed paths, without walking untracked siblings in hidden directories.
+    fn add_tracked_hidden(&mut self, root: &Path, paths: Vec<PathBuf>) {
+        let mut missing_parents = HashSet::new();
+        for path in paths {
+            let parents: Vec<_> = path
+                .ancestors()
+                .skip(1)
+                .map(|dir| (dir, root.join(dir)))
+                .take_while(|(_, dir)| !self.watch_directories.contains(dir))
+                .collect();
+            if self.paths.len() + parents.len() >= MAX_ENTRIES {
+                break;
+            }
+            // Match the walker's no-follow policy if a directory was replaced by a link.
+            if parents.iter().rev().any(|(_, dir)| dir.is_symlink()) {
+                continue;
+            }
+            let file = root.join(&path);
+            if !file.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
+                // A deleted file can reappear without an index change.
+                if let Some((_, parent)) = parents.first() {
+                    missing_parents.insert(parent.clone());
+                }
+                continue;
+            }
+            for (relative, dir) in parents {
+                self.watch_directories.insert(dir);
+                self.paths.push(format!("{}/", relative.to_string_lossy()));
+            }
+            self.paths.push(path.to_string_lossy().into_owned());
+        }
+        self.watch_directories.extend(missing_parents);
+    }
 }
 
 pub(super) fn scan_tree(root: &Path) -> Result<TreeSnapshot> {
@@ -56,10 +94,19 @@ pub(super) fn scan_tree(root: &Path) -> Result<TreeSnapshot> {
             path.push('/');
         }
         snapshot.paths.push(path);
-        // Match the existing file browser's bound on large workspaces.
-        if snapshot.paths.len() >= 50_000 {
+        if snapshot.paths.len() >= MAX_ENTRIES {
             break;
         }
+    }
+    match super::git_status::load(root) {
+        Ok((git, hidden)) => {
+            snapshot.add_tracked_hidden(root, hidden);
+            snapshot
+                .watch_directories
+                .extend(git.watch_directories.iter().cloned());
+            snapshot.git = git;
+        }
+        Err(error) => snapshot.git.error = Some(format!("Git status: {error:#}")),
     }
     // Lexicographic component ordering, folders before files at each depth.
     snapshot.paths.sort_by_cached_key(|path| {
@@ -75,11 +122,6 @@ pub(super) fn scan_tree(root: &Path) -> Result<TreeSnapshot> {
             })
             .collect::<Vec<_>>()
     });
-    snapshot.git = super::git_status::load(root).unwrap_or_else(|error| super::git_status::GitStatus {
-        error: Some(format!("Git status: {error:#}")),
-        ..Default::default()
-    });
-    snapshot.watch_directories.extend(snapshot.git.watch_directories.iter().cloned());
     Ok(snapshot)
 }
 
@@ -108,7 +150,7 @@ pub(super) fn affects_tree(root: &Path, event: &Event) -> bool {
         let Ok(relative) = path.strip_prefix(root) else {
             return false;
         };
-        // Ignore files are hidden, but their contents determine visible entries.
+        // Even untracked ignore files affect visibility. GitStatus::affects covers tracked dot paths.
         let ignore_file = relative
             .file_name()
             .is_some_and(|name| name == ".gitignore" || name == ".ignore");

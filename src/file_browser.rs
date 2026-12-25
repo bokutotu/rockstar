@@ -445,7 +445,7 @@ impl FileTree {
             .collect::<HashSet<_>>();
         self.expanded
             .retain(|path| directories.contains(path.as_str()));
-        // Hidden/ignored entries stay hidden, even when created from the tree.
+        // Creating a file does not make an untracked hidden or ignored path visible.
         let reveal = reveal.filter(|path| self.paths.iter().any(|entry| entry == path));
         if let Some(path) = reveal {
             for (index, _) in path.trim_end_matches('/').match_indices('/') {

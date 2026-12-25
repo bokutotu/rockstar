@@ -89,10 +89,25 @@ fn status_paths(data: &[u8]) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-pub(super) fn load(root: &Path) -> Result<GitStatus> {
+pub(super) fn load(root: &Path) -> Result<(GitStatus, Vec<PathBuf>)> {
     let Some(repo) = git_cmd::resolve_repo_paths(root, true)? else {
-        return Ok(GitStatus::default());
+        return Ok(Default::default());
     };
+    // Use fixed globs relative to the tree root for dotfiles and files inside dot directories.
+    let hidden = checked(
+        root,
+        &[
+            "--no-literal-pathspecs",
+            "ls-files",
+            "--cached",
+            "--deduplicate",
+            "-z",
+            "--",
+            ":(glob)**/.*",
+            ":(glob)**/.*/**",
+        ],
+    )?;
+    let hidden = nul_paths(&hidden).collect();
     let mut status = GitStatus {
         watch_directories: git_cmd::collect_git_watch_dirs(&repo),
         ..Default::default()
@@ -112,7 +127,7 @@ pub(super) fn load(root: &Path) -> Result<GitStatus> {
         status.mark(root, &repository, path, false);
     }
     if !repo.has_head {
-        return Ok(status); // A new repository still has staged/untracked decorations.
+        return Ok((status, hidden)); // A new repository still has staged/untracked decorations.
     }
     match git_cmd::resolve_base_branch(&repository) {
         git_cmd::BaseBranchResolution::Resolved(base) => {
@@ -140,5 +155,5 @@ pub(super) fn load(root: &Path) -> Result<GitStatus> {
         }
         git_cmd::BaseBranchResolution::None => {}
     }
-    Ok(status)
+    Ok((status, hidden))
 }
