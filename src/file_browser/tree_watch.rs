@@ -16,8 +16,8 @@ pub(super) struct TreeSnapshot {
 }
 
 impl TreeSnapshot {
-    // Add only indexed paths, without walking untracked siblings in hidden directories.
-    fn add_tracked_hidden(&mut self, root: &Path, paths: Vec<PathBuf>) {
+    // Restore tracked paths without walking their ignored siblings.
+    fn add_tracked_ignored(&mut self, root: &Path, paths: Vec<PathBuf>) {
         let mut missing_parents = HashSet::new();
         for path in paths {
             let parents: Vec<_> = path
@@ -67,11 +67,10 @@ pub(super) fn scan_tree(root: &Path) -> Result<TreeSnapshot> {
     }
     for entry in ignore::WalkBuilder::new(root)
         .hidden(false)
+        .ignore(false)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|entry| {
-            entry.depth() == 0 || !entry.file_name().as_encoded_bytes().starts_with(b".")
-        })
+        .filter_entry(|entry| entry.file_name() != ".git")
         .build()
     {
         let entry = entry.with_context(|| format!("Cannot scan {}", root.display()))?;
@@ -99,8 +98,8 @@ pub(super) fn scan_tree(root: &Path) -> Result<TreeSnapshot> {
         }
     }
     match super::git_status::load(root) {
-        Ok((git, hidden)) => {
-            snapshot.add_tracked_hidden(root, hidden);
+        Ok((git, tracked_ignored)) => {
+            snapshot.add_tracked_ignored(root, tracked_ignored);
             snapshot
                 .watch_directories
                 .extend(git.watch_directories.iter().cloned());
@@ -122,6 +121,7 @@ pub(super) fn scan_tree(root: &Path) -> Result<TreeSnapshot> {
             })
             .collect::<Vec<_>>()
     });
+    snapshot.paths.dedup();
     Ok(snapshot)
 }
 
@@ -150,18 +150,7 @@ pub(super) fn affects_tree(root: &Path, event: &Event) -> bool {
         let Ok(relative) = path.strip_prefix(root) else {
             return false;
         };
-        // Even untracked ignore files affect visibility. GitStatus::affects covers tracked dot paths.
-        let ignore_file = relative
-            .file_name()
-            .is_some_and(|name| name == ".gitignore" || name == ".ignore");
-        let visible = if ignore_file {
-            relative.parent().unwrap_or(Path::new(""))
-        } else {
-            relative
-        };
-        (topology || ignore_file)
-            && !visible
-                .components()
-                .any(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."))
+        (topology || relative.ends_with(".gitignore"))
+            && !relative.components().any(|part| part.as_os_str() == ".git")
     })
 }
