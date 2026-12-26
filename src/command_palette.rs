@@ -70,7 +70,11 @@ pub(crate) fn bind_mode(workspace: &Entity<WorkspaceWindow>, window: &mut Window
                     let _ =
                         workspace.update(cx, |workspace, cx| workspace.focus_for_mode(window, cx));
                 }
-                Mode::Search | Mode::LspPopup | Mode::Confirm | Mode::Switcher => {}
+                Mode::Search
+                | Mode::LspPopup
+                | Mode::Confirm
+                | Mode::Switcher
+                | Mode::PanePicker => {}
             }
             let _ = workspace.update(cx, |_, cx| cx.notify());
         })

@@ -129,9 +129,9 @@ impl FileFinder {
     fn accept(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(&path_index) = self.matches.get(index) {
             let path = self.root.join(&self.paths[path_index]);
-            cx.set_global(Mode::Normal);
+            window.close_dialog(cx);
             let _ = self.workspace.update(cx, |workspace, cx| {
-                workspace.open_file(self.target, path, window, cx)
+                workspace.open_from_browser(self.target, path, window, cx)
             });
         }
     }
@@ -201,7 +201,11 @@ impl Render for FileFinder {
     }
 }
 
-pub(crate) struct OpenFile(pub PathBuf);
+pub(crate) enum OpenFile {
+    Selected(PathBuf),
+    Created(PathBuf),
+}
+
 pub(crate) struct FileTree {
     root: PathBuf,
     git: git_status::GitStatus,
@@ -494,7 +498,7 @@ impl FileTree {
         }
         self.refresh(cx);
         if kind == EntryKind::File {
-            cx.emit(OpenFile(path));
+            cx.emit(OpenFile::Created(path));
         }
     }
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -530,7 +534,7 @@ impl FileTree {
                 }
                 self.rebuild(cx);
             } else {
-                cx.emit(OpenFile(self.root.join(path)));
+                cx.emit(OpenFile::Selected(self.root.join(path)));
             }
         }
     }

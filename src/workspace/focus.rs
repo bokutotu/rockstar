@@ -67,6 +67,20 @@ fn adjacent_target(
 }
 
 impl Tab {
+    // Background tabs retain their bounds but are not destinations for focus or files.
+    pub(super) fn pane_is_visible(&self, id: EntityId, cx: &App) -> bool {
+        let dock = self.dock.read(cx);
+        let panel = PanelId::from(id);
+        let Some(node) = dock
+            .layout(DockPlacement::Center)
+            .and_then(|layout| layout.find_node(layout.find_panel_node(panel)?))
+        else {
+            return false;
+        };
+        dock.zoomed_group().is_none_or(|zoomed| zoomed == node.id())
+            && matches!(node.kind(), PaneRef::Tabs { panels, active_ix } if panels.get(active_ix) == Some(&panel))
+    }
+
     fn focus_regions(&self, cx: &App) -> Vec<FocusRegion> {
         let mut regions = Vec::new();
         if !self.visible {
@@ -80,49 +94,29 @@ impl Tab {
                 bounds: tree.read(cx).bounds.get(),
             });
         }
-        let dock = self.dock.read(cx);
-        if let Some(layout) = dock.layout(DockPlacement::Center) {
-            for pane in &self.panes {
-                let id = pane.entity_id();
-                let panel = PanelId::from(id);
-                let Some(node) = layout
-                    .find_panel_node(panel)
-                    .and_then(|node| layout.find_node(node))
-                else {
-                    continue;
-                };
-                if dock
-                    .zoomed_group()
-                    .is_some_and(|zoomed| zoomed != node.id())
-                {
-                    continue;
-                }
-                let PaneRef::Tabs { panels, active_ix } = node.kind() else {
-                    continue;
-                };
-                // Cached background tabs retain their bounds, but are not destinations.
-                if panels.get(active_ix) != Some(&panel) {
-                    continue;
-                }
-                let pane = pane.read(cx);
-                if let Some(diff) = pane.diff() {
-                    let diff = diff.read(cx);
-                    regions.extend([
-                        FocusRegion {
-                            target: FocusTarget::DiffTree(id),
-                            bounds: diff.tree_bounds.get(),
-                        },
-                        FocusRegion {
-                            target: FocusTarget::DiffBody(id),
-                            bounds: diff.body_bounds.get(),
-                        },
-                    ]);
-                } else {
-                    regions.push(FocusRegion {
-                        target: FocusTarget::Pane(id),
-                        bounds: pane.bounds.get(),
-                    });
-                }
+        for pane in &self.panes {
+            let id = pane.entity_id();
+            if !self.pane_is_visible(id, cx) {
+                continue;
+            }
+            let pane = pane.read(cx);
+            if let Some(diff) = pane.diff() {
+                let diff = diff.read(cx);
+                regions.extend([
+                    FocusRegion {
+                        target: FocusTarget::DiffTree(id),
+                        bounds: diff.tree_bounds.get(),
+                    },
+                    FocusRegion {
+                        target: FocusTarget::DiffBody(id),
+                        bounds: diff.body_bounds.get(),
+                    },
+                ]);
+            } else {
+                regions.push(FocusRegion {
+                    target: FocusTarget::Pane(id),
+                    bounds: pane.bounds.get(),
+                });
             }
         }
         regions.retain(|region| {
@@ -232,22 +226,7 @@ impl Tab {
                 self.tree.as_ref()?.read(cx).bounds.get()
             }
             FocusTarget::Pane(id) | FocusTarget::DiffTree(id) | FocusTarget::DiffBody(id) => {
-                let dock = self.dock.read(cx);
-                let layout = dock.layout(DockPlacement::Center)?;
-                let panel = PanelId::from(id);
-                let node = layout
-                    .find_panel_node(panel)
-                    .and_then(|node| layout.find_node(node))?;
-                if dock
-                    .zoomed_group()
-                    .is_some_and(|zoomed| zoomed != node.id())
-                {
-                    return None;
-                }
-                let PaneRef::Tabs { panels, active_ix } = node.kind() else {
-                    return None;
-                };
-                if panels.get(active_ix) != Some(&panel) {
+                if !self.pane_is_visible(id, cx) {
                     return None;
                 }
                 let pane = self.panes.iter().find(|p| p.entity_id() == id)?.read(cx);

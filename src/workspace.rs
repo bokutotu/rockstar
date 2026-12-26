@@ -35,6 +35,7 @@ mod dock;
 mod edits;
 mod focus;
 mod items;
+mod pane_picker;
 mod picker;
 mod resume;
 mod terminal;
@@ -86,6 +87,7 @@ pub(crate) struct Tab {
     list_sessions: SessionLister,
     tree: Option<Entity<FileTree>>,
     tree_visible: bool,
+    pane_picker: Option<pane_picker::PanePicker>,
     pending: crate::keymap::PendingKeys,
     pending_close: Option<gpui_kit::Subscription>,
     previous_pane: Option<EntityId>,
@@ -160,8 +162,12 @@ impl Tab {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe_global::<Mode>(|this, cx| {
-            if *cx.global::<Mode>() != Mode::Normal {
+            let mode = *cx.global::<Mode>();
+            if mode != Mode::Normal {
                 this.pending.clear();
+            }
+            if mode != Mode::PanePicker && this.pane_picker.take().is_some() {
+                cx.notify();
             }
         })
         .detach();
@@ -185,6 +191,7 @@ impl Tab {
             list_sessions,
             tree: None,
             tree_visible: false,
+            pane_picker: None,
             pending: crate::keymap::PendingKeys::default(),
             pending_close: None,
             previous_pane: None,
@@ -650,16 +657,6 @@ impl Tab {
         .detach();
     }
 
-    pub(crate) fn open_file(
-        &mut self,
-        pane_id: EntityId,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_file_at(pane_id, path, None, true, window, cx);
-    }
-
     fn open_link(
         &mut self,
         source_pane: EntityId,
@@ -1019,7 +1016,14 @@ impl Tab {
                 let tree = cx.new(|cx| FileTree::new(self.root.clone(), visible, window, cx));
                 cx.subscribe_in(&tree, window, |this, _, event: &OpenFile, window, cx| {
                     let pane = this.panes[this.active].entity_id();
-                    this.open_file(pane, event.0.clone(), window, cx);
+                    match event {
+                        OpenFile::Selected(path) => {
+                            this.open_from_browser(pane, path.clone(), window, cx)
+                        }
+                        OpenFile::Created(path) => {
+                            this.open_file_at(pane, path.clone(), None, true, window, cx)
+                        }
+                    }
                 })
                 .detach();
                 cx.on_focus_in(&tree.focus_handle(cx), window, |this, _, cx| {
@@ -1100,6 +1104,10 @@ impl Tab {
         let mode = *cx.global::<Mode>();
         let parsed = Key::from_keystroke(key);
 
+        if mode == Mode::PanePicker {
+            self.pane_picker_key(parsed, window, cx);
+            return true;
+        }
         if mode == Mode::Confirm {
             return false;
         }
@@ -1439,5 +1447,8 @@ impl Render for Tab {
                 .left_0()
                 .size_full(),
             )
+            .when_some(self.pane_picker.as_ref(), |tab, picker| {
+                tab.child(picker.render(cx))
+            })
     }
 }

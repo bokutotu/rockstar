@@ -392,6 +392,7 @@ impl Tab {
                             *cx.global::<Mode>(),
                             Mode::CommandPalette
                                 | Mode::FileFinder
+                                | Mode::PanePicker
                                 | Mode::Switcher
                                 | Mode::Confirm
                         ) {

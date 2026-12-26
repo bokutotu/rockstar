@@ -12,6 +12,7 @@ pub(crate) enum Mode {
     VisualBlock,
     CommandPalette,
     FileFinder,
+    PanePicker,
     Switcher,
     Search,
     LspPopup,
@@ -30,6 +31,7 @@ impl Mode {
             Self::VisualBlock => "VISUAL BLOCK",
             Self::CommandPalette => "COMMAND",
             Self::FileFinder => "FILES",
+            Self::PanePicker => "PANES",
             Self::Switcher => "SWITCH",
             Self::Search => "SEARCH",
             Self::LspPopup => "LSP",
@@ -46,7 +48,13 @@ impl Mode {
     pub(crate) fn is_overlay(self) -> bool {
         matches!(
             self,
-            Self::CommandPalette | Self::FileFinder | Self::Switcher | Self::Search | Self::LspPopup | Self::Confirm
+            Self::CommandPalette
+                | Self::FileFinder
+                | Self::PanePicker
+                | Self::Switcher
+                | Self::Search
+                | Self::LspPopup
+                | Self::Confirm
         )
     }
 }
