@@ -1,3 +1,5 @@
+mod highlighting;
+
 use std::path::PathBuf;
 
 use gpui_kit::{
@@ -412,7 +414,7 @@ fn large_file_with_many_annotations_uses_binary_search_and_stays_fast(cx: &mut T
                     message: "unused".into(),
                 });
             }
-            v.surface.set_lsp_highlights(diags, Vec::new());
+            v.surface.set_diagnostics(diags);
             v.surface.set_lsp_annotations(line_count, 0, hints, lenses);
             cx.notify();
         });

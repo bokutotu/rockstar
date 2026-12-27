@@ -144,6 +144,18 @@ fn grammar_configs() -> Vec<GrammarConfig> {
         configs.push(config);
     }
 
+    // A blanket Markdown literal color leaks through wherever the embedded grammar
+    // leaves the foreground unset (e.g. Terraform braces and operators).
+    let mut markdown = bundled("markdown");
+    markdown.highlights = markdown
+        .highlights
+        .replace(
+            "(fenced_code_block)",
+            "(fenced_code_block !info_string)\n  (fenced_code_block_delimiter)\n  (info_string)",
+        )
+        .into();
+    configs.push(markdown);
+
     // C++'s upstream query contains only additions to C, not the common rules.
     let mut cpp = bundled("cpp");
     cpp.highlights = format!("{}\n{}", bundled("c").highlights, cpp.highlights).into();

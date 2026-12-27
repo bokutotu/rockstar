@@ -53,6 +53,18 @@ pub(crate) struct CachedLine {
 }
 
 impl CachedLine {
+    /// One color per display byte, independent of how annotations split the text runs.
+    #[cfg(test)]
+    pub(crate) fn foregrounds(&self) -> Vec<Hsla> {
+        let colors: Vec<_> = self
+            .runs
+            .iter()
+            .flat_map(|run| std::iter::repeat_n(run.color, run.len))
+            .collect();
+        assert_eq!(colors.len(), self.display_text.len());
+        colors
+    }
+
     pub(crate) fn wrap_count(&self) -> usize {
         self.shaped.wrap_boundaries.len()
     }

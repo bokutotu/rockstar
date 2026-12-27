@@ -13,7 +13,7 @@ use gpui_kit::{Bounds, Pixels, Point, Size, Task, point, px, size};
 
 use self::{
     cache::LineCache,
-    highlight::{CodeLensItem, DiagnosticSpan, InlineHint, SemanticSpan, SourceHighlighter},
+    highlight::{CodeLensItem, DiagnosticSpan, InlineHint, SourceHighlighter},
     projection::{DisplayProjection, FoldSpan},
 };
 use super::vim::{at_column, boundary, display_column};
@@ -77,7 +77,7 @@ pub(crate) struct SurfaceState {
     pub highlighter: SourceHighlighter,
     pub highlight_task: Option<Task<()>>,
     pub cache: LineCache,
-    /// Bumped whenever highlight, semantic tokens, diagnostics, hints, or lenses change.
+    /// Bumped whenever diagnostics, hints, or lenses change.
     pub style_epoch: u64,
     /// Sorted byte ranges for Visual / mouse selections.
     pub selections: Vec<Range<usize>>,
@@ -85,8 +85,6 @@ pub(crate) struct SurfaceState {
     pub search_ranges: Vec<Range<usize>>,
     /// Sorted byte ranges for LSP documentHighlight.
     pub document_highlights: Vec<Range<usize>>,
-    /// Sorted LSP semantic tokens.
-    pub semantic_tokens: Vec<SemanticSpan>,
     /// Sorted LSP diagnostics.
     pub diagnostics: Vec<DiagnosticSpan>,
     /// Sorted LSP inline hints.
@@ -140,7 +138,6 @@ impl SurfaceState {
             selections: Vec::new(),
             search_ranges: Vec::new(),
             document_highlights: Vec::new(),
-            semantic_tokens: Vec::new(),
             diagnostics: Vec::new(),
             inline_hints: Vec::new(),
             code_lenses: Vec::new(),
@@ -188,16 +185,10 @@ impl SurfaceState {
         self.rebuild_projection(buffer_lines);
     }
 
-    pub(crate) fn set_lsp_highlights(
-        &mut self,
-        mut diagnostics: Vec<DiagnosticSpan>,
-        mut semantic_tokens: Vec<SemanticSpan>,
-    ) {
+    pub(crate) fn set_diagnostics(&mut self, mut diagnostics: Vec<DiagnosticSpan>) {
         diagnostics.sort_unstable_by_key(|d| (d.range.start, d.range.end));
-        semantic_tokens.sort_unstable_by_key(|s| (s.range.start, s.range.end));
-        if self.diagnostics != diagnostics || self.semantic_tokens != semantic_tokens {
+        if self.diagnostics != diagnostics {
             self.diagnostics = diagnostics;
-            self.semantic_tokens = semantic_tokens;
             self.bump_style_epoch();
         }
     }

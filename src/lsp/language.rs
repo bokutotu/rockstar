@@ -85,7 +85,7 @@ impl Encoding {
             other => bail!("Unsupported LSP position encoding: {other}"),
         }
     }
-    pub(crate) fn width(self, c: char) -> usize {
+    fn width(self, c: char) -> usize {
         match self {
             Self::Utf8 => c.len_utf8(),
             Self::Utf16 => c.len_utf16(),

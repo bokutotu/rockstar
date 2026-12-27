@@ -68,8 +68,8 @@ syntax highlighting. These local extensions provide the missing display layer:
   unwrapped source lines; annotation-aware soft wrapping is not implemented.
 - `AnnotationClick` returns an opaque host action ID. Rockstar resolves lens
   labels during analysis and executes the command only on a click.
-- `set_semantic_tokens` accepts host-fetched tokens; Rockstar converts negotiated
-  LSP coordinates to the editor's Unicode-scalar columns first.
+- `set_semantic_tokens` accepts host-fetched tokens. Rockstar's file editor
+  uses Tree-sitter alone for syntax colors and does not call this API.
 - Completion acceptance checks the document revision and cursor, validates
   ranges, and applies the primary/additional edits against one source snapshot.
 - `is_composing` lets the host avoid displaying analysis for committed text over

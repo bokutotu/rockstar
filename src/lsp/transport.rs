@@ -259,15 +259,14 @@ fn initialization(root: &Path, adapter: &mut dyn ServerAdapter) -> Result<Value>
     let mut params = json!({"processId":std::process::id(),"clientInfo":{"name":"rockstar","version":env!("CARGO_PKG_VERSION")},"rootUri":uri,"rootPath":root,"workspaceFolders":folders,
         "capabilities":{
             "general":{"positionEncodings":["utf-16","utf-8","utf-32"]},"offsetEncoding":["utf-16","utf-8","utf-32"],
-            "workspace":{"configuration":true,"workspaceFolders":true,"applyEdit":false,"semanticTokens":{"refreshSupport":true},"inlayHint":{"refreshSupport":true},"codeLens":{"refreshSupport":true}},
+            "workspace":{"configuration":true,"workspaceFolders":true,"applyEdit":false,"inlayHint":{"refreshSupport":true},"codeLens":{"refreshSupport":true}},
             "window":{"workDoneProgress":true},
             "textDocument":{
                 "synchronization":{"didSave":true},
                 "completion":{"completionItem":{"snippetSupport":false,"documentationFormat":["markdown","plaintext"]}},
                 "hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true},"callHierarchy":{},"documentHighlight":{},"codeLens":{},
                 "inlayHint":{"resolveSupport":{"properties":["tooltip","label.tooltip","label.location","label.command","textEdits"]}},
-                "publishDiagnostics":{"versionSupport":true,"relatedInformation":true,"tagSupport":{"valueSet":[1,2]}},"diagnostic":{},
-                "semanticTokens":{"requests":{"range":true,"full":true},"tokenTypes":["namespace","type","class","enum","interface","struct","typeParameter","parameter","variable","property","enumMember","event","function","method","macro","keyword","modifier","comment","string","number","regexp","operator","decorator"],"tokenModifiers":["declaration","definition","readonly","static","deprecated","abstract","async","modification","documentation","defaultLibrary"],"formats":["relative"],"overlappingTokenSupport":false,"multilineTokenSupport":false}
+                "publishDiagnostics":{"versionSupport":true,"relatedInformation":true,"tagSupport":{"valueSet":[1,2]}},"diagnostic":{}
             }
         },"initializationOptions":Value::Null});
     adapter.customize_initialize(root, &mut params);
@@ -492,9 +491,7 @@ fn run(
                                 "workspace/applyEdit" => Some(
                                     json!({"applied":false,"failureReason":"Unsolicited workspace edits are not supported"}),
                                 ),
-                                "workspace/semanticTokens/refresh"
-                                | "workspace/inlayHint/refresh"
-                                | "workspace/codeLens/refresh" => {
+                                "workspace/inlayHint/refresh" | "workspace/codeLens/refresh" => {
                                     let _ = events.try_send(Event::Notification(
                                         key.clone(),
                                         method.into(),

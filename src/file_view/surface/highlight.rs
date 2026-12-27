@@ -9,7 +9,6 @@ use gpui_kit::{
     component::{
         Rope,
         highlighter::{DiagnosticSeverity, HighlightTheme, SyntaxHighlighter},
-        input::HighlightStyleResolver,
     },
     px,
 };
@@ -37,12 +36,6 @@ pub(crate) struct DiagnosticSpan {
     pub range: Range<usize>,
     pub severity: DiagnosticSeverity,
     pub message: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SemanticSpan {
-    pub range: Range<usize>,
-    pub name: SharedString,
 }
 
 /// Maps source byte offsets within a single line to display byte offsets after
@@ -239,7 +232,6 @@ pub(crate) fn parse_in_background(language: &'static str, text: String) -> Synta
 }
 
 pub(crate) struct LineDecorations<'a> {
-    pub semantic_tokens: &'a [SemanticSpan],
     pub diagnostics: &'a [DiagnosticSpan],
     pub inline_hints: &'a [InlineHint],
 }
@@ -284,33 +276,11 @@ pub(crate) fn build_line_runs(
         }
     }
 
-    // Build source-space highlight spans: tree-sitter -> semantic tokens -> diagnostics.
+    // Tree-sitter owns source colors. Diagnostics add underlines only.
     let mut styles =
         highlighter.styles_for_range(line_start..line_end, text_version, highlight_theme);
     if styles.is_empty() && !line_str.is_empty() {
         styles.push((line_start..line_end, HighlightStyle::default()));
-    }
-
-    // Binary-search semantic tokens intersecting this line.
-    let sem_start = decorations
-        .semantic_tokens
-        .partition_point(|s| s.range.end <= line_start);
-    let mut sem_styles: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    for span in &decorations.semantic_tokens[sem_start..] {
-        annotation_checks += 1;
-        if span.range.start >= line_end {
-            break;
-        }
-        let s = span.range.start.max(line_start);
-        let e = span.range.end.min(line_end);
-        if s < e
-            && let Some(style) = highlight_theme.style(span.name.as_ref())
-        {
-            sem_styles.push((s..e, style));
-        }
-    }
-    if !sem_styles.is_empty() {
-        styles = gpui_kit::combine_highlights(sem_styles, styles).collect();
     }
 
     // Binary-search diagnostics intersecting this line.

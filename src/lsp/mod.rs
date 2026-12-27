@@ -10,7 +10,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, Task, WeakEntity, Window,
     component::{WindowExt as _, notification::Notification},
 };
-use lsp_types::{CodeLens, Diagnostic, InlayHint, SemanticTokens, Uri};
+use lsp_types::{CodeLens, Diagnostic, InlayHint, Uri};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use transport::SessionKey;
@@ -40,7 +40,6 @@ impl<T: Default> Default for Versioned<T> {
 #[derive(Default)]
 pub(crate) struct DocumentAnalysis {
     pub diagnostics: Versioned<Vec<Diagnostic>>,
-    pub semantic_tokens: Versioned<Option<SemanticTokens>>,
     pub inlay_hints: Versioned<Vec<InlayHint>>,
     pub code_lenses: Versioned<Vec<CodeLens>>,
 }
@@ -82,7 +81,6 @@ impl DocumentBinding {
             let analysis = &this.analysis;
             if [
                 analysis.diagnostics.version,
-                analysis.semantic_tokens.version,
                 analysis.inlay_hints.version,
                 analysis.code_lenses.version,
             ]
@@ -249,28 +247,10 @@ impl DocumentBinding {
         let Ok(snap) = self.snapshot(cx) else {
             return;
         };
-        let caps = self.session.capabilities();
-        let encoding = self.session.encoding();
-        let mut queries = Vec::new();
         if self.session.supports("diagnosticProvider") {
-            queries.push(("textDocument/diagnostic", json!({})));
+            self.requests =
+                self.query_analysis(&snap, vec![("textDocument/diagnostic", json!({}))], cx);
         }
-        if self.session.supports("semanticTokensProvider") {
-            if caps["semanticTokensProvider"]["full"].is_object()
-                || caps["semanticTokensProvider"]["full"] == true
-            {
-                queries.push(("textDocument/semanticTokens/full", json!({})));
-            } else if (caps["semanticTokensProvider"]["range"].is_object()
-                || caps["semanticTokensProvider"]["range"] == true)
-                && let Ok(end) = encoding.position(&snap.text, snap.text.len())
-            {
-                queries.push((
-                    "textDocument/semanticTokens/range",
-                    json!({"range":{"start":{"line":0,"character":0},"end":end}}),
-                ));
-            }
-        }
-        self.requests = self.query_analysis(&snap, queries, cx);
         cx.emit(RefreshAnnotations);
     }
     fn query_analysis(
@@ -343,11 +323,7 @@ impl DocumentBinding {
                                 this.analysis.diagnostics = Versioned { version, value };
                             }
                         }
-                        _ => {
-                            if let Ok(value) = serde_json::from_value(value) {
-                                this.analysis.semantic_tokens = Versioned { version, value };
-                            }
-                        }
+                        _ => unreachable!("unknown analysis method: {method}"),
                     }
                     cx.notify();
                 });

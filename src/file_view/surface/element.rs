@@ -287,7 +287,6 @@ impl Element for SourceSurfaceElement {
                     return false;
                 }
                 let decorations = LineDecorations {
-                    semantic_tokens: &surface.semantic_tokens,
                     diagnostics: &surface.diagnostics,
                     inline_hints: &surface.inline_hints,
                 };

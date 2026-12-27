@@ -12,23 +12,39 @@ fn open_editor(
     cx: &mut TestAppContext,
     answer_line: &str,
 ) -> (ui::TempWorkspace, AnyWindowHandle, mpsc::Receiver<Mail>) {
-    let ws = ui::TempWorkspace::new("lsp-keys");
     // Leave room to scroll when a lens is inserted above the cursor.
     let source = format!("\n\n{answer_line}\nfn main() {{\n    let x = answer();\n}}\n");
-    ws.write("main.rs", &format!("{source}{}", "\n".repeat(100)));
+    open_file_with_server(
+        cx,
+        "main.rs",
+        &format!("{source}{}", "\n".repeat(100)),
+        ServerKind::Rust,
+        json!({"referencesProvider": true, "codeLensProvider": {}, "inlayHintProvider": true}),
+    )
+}
+
+fn open_file_with_server(
+    cx: &mut TestAppContext,
+    name: &str,
+    source: &str,
+    kind: ServerKind,
+    capabilities: Value,
+) -> (ui::TempWorkspace, AnyWindowHandle, mpsc::Receiver<Mail>) {
+    let ws = ui::TempWorkspace::new("lsp");
+    ws.write(name, source);
 
     let (mail, requests) = mpsc::channel();
     let _server = cx.update(|cx| {
         cx.observe_new::<LspWorkspace>(move |workspace, _, _| {
-            let kind = ServerKind::Rust;
-            let key = SessionKey { kind, root: workspace.root.clone() };
+            let key = SessionKey {
+                kind,
+                root: workspace.root.clone(),
+            };
             let session = ServerSession {
                 kind,
                 devshell: workspace.devshell.clone(),
                 state: Arc::new(Mutex::new(ServerState::Ready {
-                    capabilities: Arc::new(json!({
-                        "referencesProvider": true, "codeLensProvider": {}, "inlayHintProvider": true
-                    })),
+                    capabilities: Arc::new(capabilities.clone()),
                     encoding: Encoding::Utf16,
                 })),
                 mail: mail.clone(),
@@ -41,6 +57,77 @@ fn open_editor(
     ui::input(window, "\\ff", cx);
     ui::press(window, "enter", cx);
     (ws, window, requests)
+}
+
+#[gpui_kit::test]
+fn late_analysis_adds_a_diagnostic_without_recoloring_terraform(cx: &mut TestAppContext) {
+    let (tx, rx) = mpsc::channel();
+    let _capture =
+        cx.update(|cx| cx.observe_new::<FileView>(move |_, _, cx| tx.send(cx.entity()).unwrap()));
+    let source = r#"resource "google_compute_firewall" "https" {
+  name = "nix-cache-https"
+}
+"#;
+    let name = source.lines().nth(1).unwrap();
+    let start = name.find("ttps").unwrap();
+    let end = start + "ttps".len();
+    let (_ws, window, requests) = open_file_with_server(
+        cx,
+        "network.tf",
+        source,
+        ServerKind::Terraform,
+        json!({
+            "diagnosticProvider": {},
+            "semanticTokensProvider": {
+                "full": true,
+                "legend": {"tokenTypes": ["type", "enumMember"], "tokenModifiers": ["defaultLibrary"]}
+            }
+        }),
+    );
+    let view = rx.try_recv().unwrap();
+    let frame = |cx: &TestAppContext| {
+        cx.read(|cx| {
+            let cache = &view.read(cx).surface.cache;
+            let header = cache.get(0).unwrap();
+            let name = cache.get(1).unwrap();
+            let underlined = name.runs.iter().flat_map(|run| {
+                std::iter::repeat_n(run.underline.is_some_and(|u| u.wavy), run.len)
+            });
+            (
+                [header.foregrounds(), name.foregrounds()],
+                underlined.collect::<Vec<_>>(),
+            )
+        })
+    };
+
+    // Let syntax parsing finish, but withhold all server responses until after the first paint.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    ui::settle(window, cx);
+    let (before, underline) = frame(cx);
+    assert!(!underline.contains(&true));
+    for message in requests.try_iter() {
+        let Mail::Send(method, _, Some(reply)) = message else {
+            continue;
+        };
+        let result = match method.as_str() {
+            "textDocument/diagnostic" => json!({"kind":"full", "items":[{
+                "range":{"start":{"line":1,"character":start}, "end":{"line":1,"character":end}},
+                "severity":1, "message":"Invalid suffix"
+            }]}),
+            // Like terraform-ls, classify both quoted block labels as enum members if asked.
+            "textDocument/semanticTokens/full" => {
+                json!({"data":[0,0,8,0,0, 0,9,25,1,1, 0,26,7,1,0]})
+            }
+            _ => panic!("Unexpected LSP request: {method}"),
+        };
+        reply.try_send(Ok(result)).unwrap();
+    }
+    ui::settle(window, cx);
+    let (after, underline) = frame(cx);
+    assert_eq!(before, after);
+    let mut expected = vec![false; name.len()];
+    expected[start..end].fill(true);
+    assert_eq!(underline, expected);
 }
 
 fn respond(requests: &mpsc::Receiver<Mail>) {
