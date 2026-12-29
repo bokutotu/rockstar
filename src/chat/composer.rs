@@ -20,7 +20,7 @@ use super::{
 };
 
 use crate::{
-    agent::{AgentCommand, AgentKind, ContextUsage, PromptRequest},
+    agent::{AgentKind, ContextUsage},
     file_search, input_shortcuts,
     mode::Mode,
 };
@@ -308,17 +308,9 @@ impl ComposerView {
         if text.trim().is_empty() {
             return;
         }
-        let result = self
-            .session
-            .read(cx)
-            .commands
-            .try_send(AgentCommand::Prompt(PromptRequest { text }));
-        match result {
+        match self.session.update(cx, |session, _| session.submit(text)) {
             Ok(()) => self.clear(window, cx),
-            Err(_) => window.push_notification(
-                Notification::error(self.session.read(cx).kind.disconnected_message()),
-                cx,
-            ),
+            Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
         }
     }
 

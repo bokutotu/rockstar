@@ -361,8 +361,9 @@ impl CommandPaletteView {
                 return;
             }
             "new" => {
-                tab.update(cx, |workspace, cx| workspace.new_chat(window, cx));
-                Ok(())
+                self.dismiss(cx);
+                tab.update(cx, |tab, cx| tab.request_new_chat(window, cx));
+                return;
             }
             "close" | "q" | "q!" => {
                 tab.update(cx, |workspace, cx| workspace.close_active_pane(window, cx))

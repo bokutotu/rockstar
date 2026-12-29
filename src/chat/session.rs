@@ -6,6 +6,7 @@ use gpui_kit::{
 
 use crate::agent::{
     AgentCommand, AgentError, AgentEvent, AgentKind, ContextUsage, Message, OpenedChat,
+    PromptRequest,
 };
 
 /// A conversation and draft shared by every pane displaying this session.
@@ -21,7 +22,9 @@ pub(crate) struct ChatSession {
     /// Current tool or compaction activity; never part of history.
     pub(super) activity: Option<String>,
     pub(super) context_usage: Option<ContextUsage>,
-    pub(super) commands: Sender<AgentCommand>,
+    commands: Sender<AgentCommand>,
+    /// Count from submission, including prompts queued behind the active one.
+    outstanding_prompts: usize,
     assistant: Option<usize>,
     _events: Task<()>,
 }
@@ -41,6 +44,7 @@ impl ChatSession {
         opened: OpenedChat,
         kind: AgentKind,
         number: usize,
+        prompt_sent: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -85,6 +89,7 @@ impl ChatSession {
             }
             let _ = this.update_in(cx, |this, _, cx| {
                 this.finish_prompt(cx);
+                this.outstanding_prompts = 0;
                 this.set_context_usage(None, cx);
             });
         });
@@ -97,6 +102,7 @@ impl ChatSession {
             activity: None,
             context_usage: None,
             commands: agent.command_sender(),
+            outstanding_prompts: usize::from(prompt_sent),
             assistant: None,
             _events: task,
         }
@@ -112,13 +118,26 @@ impl ChatSession {
         opened: OpenedChat,
         kind: AgentKind,
         number: usize,
+        prompt_sent: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Dropping the old receiver task prevents late replies from entering the new chat.
-        *self = Self::new(opened, kind, number, window, cx);
+        *self = Self::new(opened, kind, number, prompt_sent, window, cx);
         cx.emit(ConversationChange::Reset(self.messages.clone()));
         cx.notify();
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.outstanding_prompts > 0
+    }
+
+    pub(super) fn submit(&mut self, text: String) -> Result<(), AgentError> {
+        self.commands
+            .try_send(AgentCommand::Prompt(PromptRequest { text }))
+            .map_err(|_| anyhow::anyhow!(self.kind.disconnected_message()))?;
+        self.outstanding_prompts += 1;
+        Ok(())
     }
 
     pub(crate) fn cancel(&self) -> Result<(), AgentError> {
@@ -154,6 +173,7 @@ impl ChatSession {
     }
 
     fn finish_prompt(&mut self, cx: &mut Context<Self>) {
+        self.outstanding_prompts = self.outstanding_prompts.saturating_sub(1);
         // An extension may handle a command without creating a user message.
         if let Some(index) = self.pending_user.take() {
             self.messages.remove(index);
@@ -218,6 +238,7 @@ impl ChatSession {
             AgentEvent::ContextUsageUpdated(usage) => self.set_context_usage(usage, cx),
             AgentEvent::PromptFinished | AgentEvent::PromptCancelled => self.finish_prompt(cx),
             AgentEvent::PendingPromptsReturned(prompts) => {
+                self.outstanding_prompts = self.outstanding_prompts.saturating_sub(prompts.len());
                 let draft = restore_pending_prompts(&self.draft, &prompts);
                 self.set_draft(draft.into(), cx);
             }

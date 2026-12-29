@@ -542,6 +542,43 @@ impl Tab {
         );
     }
 
+    pub(crate) fn request_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.panes[self.active]
+            .read(cx)
+            .session(cx)
+            .filter(|session| session.read(cx).is_running())
+        else {
+            self.new_chat(window, cx);
+            return;
+        };
+        let target = session.entity_id();
+        let owner = cx.entity().downgrade();
+        window.close_dialog(cx);
+        cx.set_global(Mode::Confirm);
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let owner = owner.clone();
+            dialog
+                .centered()
+                .entrance(DialogEntrance::None)
+                .confirm()
+                .title("Start a new session?")
+                .description(
+                    "The current session is still running. Stop it and start a new session?",
+                )
+                .ok_text("Stop and start new")
+                .on_close(|_, _, cx| cx.set_global(Mode::Normal))
+                .on_ok(move |_, window, cx| {
+                    let _ = owner.update(cx, |tab, cx| {
+                        let current = tab.panes[tab.active].read(cx).item_id(cx);
+                        if tab.visible && current == Some(target) {
+                            tab.new_chat(window, cx);
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
     pub(crate) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self.panes[self.active]
             .read(cx)
@@ -616,6 +653,7 @@ impl Tab {
                 else {
                     return;
                 };
+                let prompt_sent = prompt.is_some();
                 let result = result.and_then(|opened| {
                     if let Some(text) = prompt {
                         opened
@@ -637,14 +675,15 @@ impl Tab {
                                 this.next_chat_number(kind, Some(session.entity_id()), cx)
                             };
                             session.update(cx, |session, cx| {
-                                session.replace(opened, kind, number, window, cx)
+                                session.replace(opened, kind, number, prompt_sent, window, cx)
                             });
                         }
                     }
                     (Ok(opened), None) => {
                         let number = this.next_chat_number(kind, None, cx);
-                        let session =
-                            cx.new(|cx| ChatSession::new(opened, kind, number, window, cx));
+                        let session = cx.new(|cx| {
+                            ChatSession::new(opened, kind, number, prompt_sent, window, cx)
+                        });
                         let id = this.register_item(OpenItem::Chat(session), cx);
                         this.show_item(pane.entity_id(), id, window, cx);
                     }

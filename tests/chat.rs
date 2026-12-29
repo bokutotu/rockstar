@@ -3,12 +3,14 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, Pixels, Role, ScrollDelta, TestAppContext, point, px,
+    AnyWindowHandle, AppContext as _, ElementId, Pixels, Role, ScrollDelta, TestAppContext,
+    component::WindowExt as _,
+    point, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use rockstar::{
     HeadlessHooks,
-    agent::{self, AgentBackend, AgentEvent, ContextUsage, Message, OpenedChat},
+    agent::{self, AgentBackend, AgentCommand, AgentEvent, ContextUsage, Message, OpenedChat},
 };
 
 fn sample_messages(count: usize, prefix: &str) -> Vec<Message> {
@@ -171,6 +173,86 @@ fn uppercase_i_resumes_following_new_messages(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+}
+
+fn open_running_chat(
+    ws: &common::TempWorkspace,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Arc<Mutex<Vec<AgentBackend>>>) {
+    let (hooks, backends) = hooks_with_chats(vec![vec![], vec![]]);
+    let window = common::open_app(&ws.dir, hooks, cx);
+    common::run_command(window, "pi", cx);
+    common::input(window, "i", cx);
+    common::input(window, "hello", cx);
+    common::press(window, "ctrl-enter", cx);
+    common::press(window, "escape", cx);
+    assert!(matches!(
+        backends.lock().unwrap()[0].commands.try_recv(),
+        Ok(AgentCommand::Prompt(_))
+    ));
+    (window, backends)
+}
+
+#[gpui_kit::test]
+fn new_chat_requires_confirmation_while_running(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("chat-new-running");
+    let (window, backends) = open_running_chat(&ws, cx);
+
+    // Protect the prompt even before the backend echoes the user message.
+    common::run_command(window, "new", cx);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(window.find("ok").label(), Some("Stop and start new"));
+    })
+    .unwrap();
+    common::press(window, "escape", cx);
+    let events = {
+        let backends = backends.lock().unwrap();
+        assert_eq!(backends.len(), 1);
+        assert!(backends[0].commands.is_empty(), "Esc cancelled the prompt");
+        backends[0].events.clone()
+    };
+    events
+        .try_send(AgentEvent::UserMessage("hello".into()))
+        .unwrap();
+    events
+        .try_send(AgentEvent::AssistantFinished("reply".into()))
+        .unwrap();
+    common::settle(window, cx);
+    cx.update_window(window, |_, window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(window.find(("message", 1usize)).visible());
+    })
+    .unwrap();
+
+    // A message can finish before the whole prompt does.
+    common::run_command(window, "new", cx);
+    cx.update_window(window, |_, window, cx| window.click("ok", cx))
+        .unwrap();
+    common::settle(window, cx);
+    assert_eq!(backends.lock().unwrap().len(), 2);
+    assert!(events.is_closed());
+    cx.update_window(window, |_, window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(window.find_all_by_role(Role::Article).is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn new_chat_skips_confirmation_when_idle(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("chat-new-idle");
+    let (window, backends) = open_running_chat(&ws, cx);
+    let events = backends.lock().unwrap()[0].events.clone();
+    events.try_send(AgentEvent::PromptFinished).unwrap();
+    common::settle(window, cx);
+
+    common::run_command(window, "new", cx);
+    cx.update_window(window, |_, window, cx| {
+        assert!(!window.has_active_dialog(cx));
+    })
+    .unwrap();
+    assert_eq!(backends.lock().unwrap().len(), 2);
+    assert!(events.is_closed());
 }
 
 #[gpui_kit::test]
