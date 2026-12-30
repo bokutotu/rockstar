@@ -16,6 +16,10 @@ use crate::common;
 const PI: &str = r#"#!/bin/sh
 while IFS= read -r request; do
     case "$request" in
+        *'"get_state"'*)
+            id=$(printf '%s\n' "$request" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+            printf '%s\n' '{"type":"response","command":"get_state","id":"'"$id"'","success":true,"data":{"sessionId":"session-1","model":{"id":"model-a","name":"Model A","provider":"prov-a"},"thinkingLevel":"off"}}'
+            ;;
         *'"prompt"'*)
             printf '%s\n' "$request" > request.tmp
             mv request.tmp prompt.json

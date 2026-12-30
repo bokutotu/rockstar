@@ -39,6 +39,7 @@ mod test_support;
 
 use std::{
     env,
+    ffi::OsString,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -54,7 +55,9 @@ use gpui_kit::{
     px, size,
 };
 
-use agent::{AgentBackend, AgentError, AgentKind, ChatStart, Message, OpenedChat, SavedSession};
+use agent::{
+    AgentBackend, AgentError, AgentKind, ChatStart, Message, ModelStatus, OpenedChat, SavedSession,
+};
 use app::{dispatch_requests, open_dock_window};
 use instance::{InstanceServer, OpenWorkspaceRequest};
 use launch::{LaunchMode, StartupStatus};
@@ -85,6 +88,43 @@ impl HeadlessHooks {
             ..Self::default()
         }
     }
+
+    /// Exercise the real Codex app-server client with a caller-supplied executable.
+    pub fn with_codex_executable(executable: PathBuf) -> Self {
+        Self {
+            connect: Arc::new(move |kind, cwd, start| {
+                anyhow::ensure!(kind == AgentKind::Codex, "expected a Codex chat");
+                codex::connect(cwd, &executable_environment(&executable), start)
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Exercise the real Agy ACP client with a caller-supplied executable.
+    pub fn with_agy_executable(executable: PathBuf) -> Self {
+        Self {
+            connect: Arc::new(move |kind, cwd, start| {
+                anyhow::ensure!(kind == AgentKind::Agy, "expected an Agy chat");
+                agy::connect(cwd, &executable_environment(&executable), start)
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+fn executable_environment(executable: &Path) -> devshell::ResolutionOutcome {
+    let directory = executable
+        .parent()
+        .expect("executable path must have a parent directory");
+    let path = format!(
+        "{}:{}",
+        directory.display(),
+        env::var("PATH").unwrap_or_default()
+    );
+    devshell::ResolutionOutcome::Activated(Arc::new(devshell::EnvMap::from_pairs(vec![(
+        OsString::from("PATH"),
+        OsString::from(path),
+    )])))
 }
 
 impl Default for HeadlessHooks {
@@ -139,7 +179,11 @@ pub fn open_headless_chat_app(
     syntax::init().context("Cannot initialize syntax highlighting")?;
     init_ui(cx);
     let (agent, backend) = agent::channel();
-    let initial = Arc::new(Mutex::new(Some(OpenedChat { agent, messages })));
+    let initial = Arc::new(Mutex::new(Some(OpenedChat {
+        agent,
+        messages,
+        status: ModelStatus::default(),
+    })));
     let connector: workspace::AgentConnector = Arc::new(move |_, _, _, _| {
         initial
             .lock()

@@ -17,14 +17,27 @@ use serde_json::Value;
 
 const FAKE_PI: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
+provider=prov-a
+model_id=model-a
+model_name='Model A'
+effort=off
 while IFS= read -r request; do
   id=$(printf '%s\n' "$request" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$request" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"type":"response","command":"get_state","id":"'"$id"'","success":true,"data":{"sessionId":"session-1","model":{"id":"'"$model_id"'","name":"'"$model_name"'","provider":"'"$provider"'"},"thinkingLevel":"'"$effort"'"}}'
+      ;;
     *'"type":"get_available_models"'*)
       printf '%s\n' '{"type":"response","command":"get_available_models","id":"'"$id"'","success":true,"data":{"models":[{"id":"model-a","name":"Model A","provider":"prov-a"},{"id":"model-b","name":"Model B","provider":"prov-b"}]}}'
       ;;
     *'"type":"set_model"'*)
       printf '%s' "$request" > "$dir/set_model.json"
+      provider=$(printf '%s\n' "$request" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')
+      model_id=$(printf '%s\n' "$request" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
+      case "$model_id" in
+        model-b) model_name='Model B'; effort=high ;;
+        *) model_name='Model A'; effort=off ;;
+      esac
       printf '%s\n' '{"type":"response","command":"set_model","id":"'"$id"'","success":true,"data":{}}'
       ;;
     *'"type":"prompt"'*)
@@ -84,7 +97,10 @@ fn model_picker_lists_and_applies_a_model_before_the_first_prompt(cx: &mut TestA
     });
 
     cx.update_window(window, |_, window, _| {
-        assert_eq!(window.find("model-status").label(), Some("Model: Default"));
+        assert_eq!(
+            window.find("model-status").label(),
+            Some("Model: prov-a · Model A · off")
+        );
     })
     .unwrap();
 
@@ -116,7 +132,8 @@ fn model_picker_lists_and_applies_a_model_before_the_first_prompt(cx: &mut TestA
     common::press(window, "enter", cx);
     wait_for(window, cx, "model applied", |window, cx| {
         !window.has_active_dialog(cx)
-            && window.find("model-status").label() == Some("Model: prov-b · Model B")
+            && window.find("model-status").label()
+                == Some("Model: prov-b · Model B · high")
     });
 
     let recorded: Value =
@@ -139,7 +156,7 @@ fn model_picker_lists_and_applies_a_model_before_the_first_prompt(cx: &mut TestA
     cx.update_window(window, |_, window, _| {
         assert_eq!(
             window.find("model-status").label(),
-            Some("Model: prov-b · Model B")
+            Some("Model: prov-b · Model B · high")
         );
     })
     .unwrap();
@@ -150,6 +167,9 @@ dir=$(dirname "$0")
 while IFS= read -r request; do
   id=$(printf '%s\n' "$request" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$request" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"type":"response","command":"get_state","id":"'"$id"'","success":true,"data":{"sessionId":"session-1","model":{"id":"model-a","name":"Model A","provider":"prov-a"},"thinkingLevel":"off"}}'
+      ;;
     *'"type":"get_available_models"'*)
       printf '%s\n' '{"type":"response","command":"get_available_models","id":"'"$id"'","success":false,"error":"models unavailable"}'
       ;;
@@ -181,7 +201,10 @@ fn model_list_failure_keeps_the_chat_usable(cx: &mut TestAppContext) {
         !window.has_active_dialog(cx) && window.try_find("model-picker-status").is_none()
     });
     cx.update_window(window, |_, window, _| {
-        assert_eq!(window.find("model-status").label(), Some("Model: Default"));
+        assert_eq!(
+            window.find("model-status").label(),
+            Some("Model: prov-a · Model A · off")
+        );
     })
     .unwrap();
 
@@ -224,6 +247,7 @@ fn resumed_sessions_cannot_change_models(cx: &mut TestAppContext) {
             Ok(OpenedChat {
                 agent,
                 messages: Vec::new(),
+                status: Default::default(),
             })
         }),
         list_sessions: Arc::new(|kind, _, cx| {
@@ -262,4 +286,93 @@ fn resumed_sessions_cannot_change_models(cx: &mut TestAppContext) {
         assert!(window.try_find("model-status").is_none());
     })
     .unwrap();
+}
+
+const FAKE_CODEX: &str = r#"#!/bin/sh
+while IFS= read -r request; do
+  id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$request" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"thread":{"id":"thread-1"},"model":"model-a","reasoningEffort":"off"}}'
+      ;;
+    *'"method":"model/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"data":[{"id":"model-a","displayName":"Model A","hidden":false},{"id":"model-b","displayName":"Model B"}],"nextCursor":null}}'
+      ;;
+  esac
+done
+"#;
+
+#[gpui_kit::test]
+fn codex_shows_initial_model_and_updates_it_when_changed(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("codex-model-status");
+    let executable = ws.write("codex", FAKE_CODEX);
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let window = common::open_app(&ws.dir, HeadlessHooks::with_codex_executable(executable), cx);
+    common::run_command(window, "codex", cx);
+    wait_for(window, cx, "codex chat", |window, _| {
+        window.try_find("chat").is_some_and(|chat| chat.visible())
+    });
+    wait_for(window, cx, "initial model status", |window, _| {
+        window.find("model-status").label() == Some("Model: Model A · off")
+    });
+
+    common::run_command(window, "model", cx);
+    wait_for(window, cx, "codex model candidates", |window, _| {
+        window.find_all_by_role(Role::ListBoxOption).len() == 2
+    });
+    common::input(window, "Model B", cx);
+    common::press(window, "enter", cx);
+    wait_for(window, cx, "updated model status", |window, cx| {
+        !window.has_active_dialog(cx)
+            && window.find("model-status").label() == Some("Model: Model B · off")
+    });
+}
+
+const FAKE_AGY: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+while IFS= read -r request; do
+  id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$request" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"session-1","models":{"availableModels":[{"modelId":"model-a","name":"Model A"},{"modelId":"model-b","name":"Model B"}],"currentModelId":"model-a"},"configOptions":[{"id":"model","category":"model","currentValue":"model-a","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]},{"id":"thought_level","category":"thought_level","currentValue":"off","options":[{"value":"off","name":"Off"},{"value":"high","name":"High"}]}]}}'
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%s' "$request" > "$dir/set_model.json"
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","category":"model","currentValue":"model-b","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"off","name":"Off"},{"value":"high","name":"High"}]}]}}}'
+      ;;
+  esac
+done
+"#;
+
+#[gpui_kit::test]
+fn agy_shows_initial_model_and_updates_it_when_changed(cx: &mut TestAppContext) {
+    let ws = common::TempWorkspace::new("agy-model-status");
+    let executable = ws.write("agy", FAKE_AGY);
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let window = common::open_app(&ws.dir, HeadlessHooks::with_agy_executable(executable), cx);
+    common::run_command(window, "agy", cx);
+    wait_for(window, cx, "agy chat", |window, _| {
+        window.try_find("chat").is_some_and(|chat| chat.visible())
+    });
+    wait_for(window, cx, "initial model status", |window, _| {
+        window.find("model-status").label() == Some("Model: Model A · Off")
+    });
+
+    common::run_command(window, "model", cx);
+    wait_for(window, cx, "agy model candidates", |window, _| {
+        window.find_all_by_role(Role::ListBoxOption).len() == 2
+    });
+    common::input(window, "Model B", cx);
+    common::press(window, "enter", cx);
+    wait_for(window, cx, "updated model status", |window, cx| {
+        !window.has_active_dialog(cx)
+            && window.find("model-status").label() == Some("Model: Model B · High")
+    });
 }

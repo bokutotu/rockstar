@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     self, AgentBackend, AgentCommand, AgentError, AgentEvent, ChatStart, ContextUsage, Message,
-    ModelChoice, OpenedChat, PromptRequest, ResumeTarget, SavedSession,
+    ModelChoice, ModelStatus, OpenedChat, PromptRequest, ResumeTarget, SavedSession,
     rpc::{
         JsonRpcFrame as IncomingFrame, LIST_TIMEOUT, LineTransport, OPEN_TIMEOUT, ServerReply,
         parse_jsonrpc_frame, send_jsonrpc_notification, send_jsonrpc_reply, send_jsonrpc_request,
@@ -31,7 +31,13 @@ struct CodexAgent {
     queued: VecDeque<PromptRequest>,
     active: Option<ActiveTurn>,
     selected_model: Option<ModelChoice>,
+    effort: Option<String>,
     pending_model_lists: Vec<PendingModelList>,
+}
+
+struct Startup {
+    messages: Vec<Message>,
+    status: ModelStatus,
 }
 
 struct PendingModelList {
@@ -111,8 +117,9 @@ pub(crate) fn connect(
             let startup =
                 block_on(codex.initialize_thread(&canonical_cwd, resume_id.as_deref(), &backend));
             match startup {
-                Ok(messages) => {
-                    if ready.send(Ok(messages)).is_ok() {
+                Ok(Startup { messages, status }) => {
+                    codex.effort = status.effort.clone();
+                    if ready.send(Ok(Startup { messages, status })).is_ok() {
                         codex.run(backend);
                     }
                 }
@@ -121,10 +128,14 @@ pub(crate) fn connect(
                 }
             }
         })?;
-    let messages = initialized
+    let Startup { messages, status } = initialized
         .recv_timeout(OPEN_TIMEOUT)
         .context("Timed out or disconnected while opening the codex session")??;
-    Ok(OpenedChat { agent, messages })
+    Ok(OpenedChat {
+        agent,
+        messages,
+        status,
+    })
 }
 
 pub(crate) fn list_sessions(
@@ -192,6 +203,7 @@ fn spawn_app_server(
         queued: VecDeque::new(),
         active: None,
         selected_model: None,
+        effort: None,
         pending_model_lists: Vec::new(),
     })
 }
@@ -225,7 +237,7 @@ impl CodexAgent {
         cwd: &Path,
         resume_id: Option<&str>,
         backend: &AgentBackend,
-    ) -> Result<Vec<Message>, AgentError> {
+    ) -> Result<Startup, AgentError> {
         self.initialize_handshake(Some(backend), None).await?;
         let cwd_str = cwd.to_string_lossy();
         match resume_id {
@@ -247,7 +259,11 @@ impl CodexAgent {
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| anyhow!("codex did not return a thread id"))?;
                 self.thread_id = thread_id.to_owned();
-                Ok(Vec::new())
+                let status = self.resolve_initial_status(&response, backend).await;
+                Ok(Startup {
+                    messages: Vec::new(),
+                    status,
+                })
             }
             Some(target_id) => {
                 self.thread_id = target_id.to_owned();
@@ -276,12 +292,56 @@ impl CodexAgent {
                     bail!("The selected session belongs to another workspace");
                 }
                 self.thread_id = loaded_id.to_owned();
-                if turns_have_full_items(&thread["turns"]) {
-                    Ok(messages_from_turns(&thread["turns"]))
+                let messages = if turns_have_full_items(&thread["turns"]) {
+                    messages_from_turns(&thread["turns"])
                 } else {
-                    self.load_paginated_items(backend).await
-                }
+                    self.load_paginated_items(backend).await?
+                };
+                let status = self.resolve_initial_status(&response, backend).await;
+                Ok(Startup { messages, status })
             }
+        }
+    }
+
+    async fn resolve_initial_status(
+        &mut self,
+        response: &Value,
+        backend: &AgentBackend,
+    ) -> ModelStatus {
+        let model_id = response
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let effort = response
+            .get("reasoningEffort")
+            .and_then(Value::as_str)
+            .filter(|effort| !effort.is_empty())
+            .map(str::to_owned);
+        let Some(model_id) = model_id else {
+            return ModelStatus {
+                model: None,
+                effort,
+            };
+        };
+        let mut label = model_id.clone();
+        let id = self.next_id();
+        if self
+            .send_request(id, "model/list", json!({ "limit": 100 }))
+            .is_ok()
+            && let Ok(response) = self.read_response(id, Some(backend), None).await
+            && let Some(model) = parse_codex_models(&response)
+                .into_iter()
+                .find(|model| model.id == model_id)
+        {
+            label = model.label;
+        }
+        ModelStatus {
+            model: Some(ModelChoice {
+                id: model_id,
+                label,
+            }),
+            effort,
         }
     }
 
@@ -457,11 +517,15 @@ impl CodexAgent {
                 }
                 Incoming::Command(Ok(AgentCommand::SetModel { request_id, model })) => {
                     self.selected_model = Some(model.clone());
+                    let status = ModelStatus {
+                        model: Some(model),
+                        effort: self.effort.clone(),
+                    };
                     if backend
                         .events
                         .try_send(AgentEvent::ModelChanged {
                             request_id,
-                            result: Ok(model),
+                            result: Ok(status),
                         })
                         .is_err()
                     {
@@ -1040,7 +1104,7 @@ while IFS= read -r request; do
       printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
       ;;
     *'"method":"thread/start"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"thread":{"id":"thread-1"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"thread":{"id":"thread-1"},"model":"model-a","reasoningEffort":"off"}}'
       ;;
     *'"method":"model/list"'*)
       printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"data":[{"id":"model-a","displayName":"Model A","hidden":false},{"id":"model-b","displayName":"Model B"},{"id":"secret","displayName":"Secret","hidden":true}],"nextCursor":null}}'
@@ -1135,7 +1199,13 @@ done
             panic!("expected ModelChanged");
         };
         assert_eq!(request_id, 12);
-        assert_eq!(result.unwrap(), chosen);
+        assert_eq!(
+            result.unwrap(),
+            ModelStatus {
+                model: Some(chosen),
+                effort: Some("off".into()),
+            }
+        );
 
         commands
             .try_send(AgentCommand::Prompt(PromptRequest {

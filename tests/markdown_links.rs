@@ -33,6 +33,7 @@ fn open_chat_app(
             Ok(OpenedChat {
                 agent,
                 messages: Vec::new(),
+                status: Default::default(),
             })
         }),
         ..HeadlessHooks::default()

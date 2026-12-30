@@ -46,6 +46,7 @@ fn waits_for_all_agents_before_showing_sessions_and_resumes_selected(cx: &mut Te
             Ok(OpenedChat {
                 agent,
                 messages: vec![Message::Assistant("resumed agy reply".into())],
+                status: Default::default(),
             })
         }),
         list_sessions: Arc::new(move |kind, _, cx| {

@@ -89,6 +89,7 @@ pub enum ChatStart {
 pub struct OpenedChat {
     pub agent: Agent,
     pub messages: Vec<Message>,
+    pub status: ModelStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +109,13 @@ pub struct ModelChoice {
     pub id: String,
     /// Human-readable label for pickers and status display.
     pub label: String,
+}
+
+/// The model and effort currently selected in an agent session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelStatus {
+    pub model: Option<ModelChoice>,
+    pub effort: Option<String>,
 }
 
 /// One ordered stream keeps cancellation behind earlier submissions and ahead
@@ -152,8 +160,9 @@ pub enum AgentEvent {
     },
     ModelChanged {
         request_id: u64,
-        result: Result<ModelChoice, String>,
+        result: Result<ModelStatus, String>,
     },
+    ModelStatusChanged(ModelStatus),
     Error(AgentError),
 }
 

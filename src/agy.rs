@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     self, AgentBackend, AgentCommand, AgentError, AgentEvent, ChatStart, ContextUsage, Message,
-    ModelChoice, OpenedChat, PromptRequest, ResumeTarget, SavedSession,
+    ModelChoice, ModelStatus, OpenedChat, PromptRequest, ResumeTarget, SavedSession,
     rpc::{
         JsonRpcFrame as IncomingFrame, LIST_TIMEOUT, LineTransport, OPEN_TIMEOUT, ServerReply,
         parse_jsonrpc_frame, send_jsonrpc_notification, send_jsonrpc_reply, send_jsonrpc_request,
@@ -39,6 +39,13 @@ struct AgyAgent {
     transcript_watch: Option<TranscriptWatch>,
     models: Vec<ModelChoice>,
     model_set_requests: Vec<(u64, u64, ModelChoice)>,
+    pending_model_change: Option<u64>,
+    status: ModelStatus,
+}
+
+struct Startup {
+    messages: Vec<Message>,
+    status: ModelStatus,
 }
 
 struct ActivePrompt {
@@ -93,8 +100,9 @@ pub(crate) fn connect(
             let startup =
                 block_on(agy.initialize_session(&canonical_cwd, resume_id.as_deref(), &backend));
             match startup {
-                Ok(messages) => {
-                    if ready.send(Ok(messages)).is_ok() {
+                Ok(Startup { messages, status }) => {
+                    agy.status = status.clone();
+                    if ready.send(Ok(Startup { messages, status })).is_ok() {
                         agy.run(backend);
                     }
                 }
@@ -103,10 +111,14 @@ pub(crate) fn connect(
                 }
             }
         })?;
-    let messages = initialized
+    let Startup { messages, status } = initialized
         .recv_timeout(OPEN_TIMEOUT)
         .context("Timed out or disconnected while opening the agy session")??;
-    Ok(OpenedChat { agent, messages })
+    Ok(OpenedChat {
+        agent,
+        messages,
+        status,
+    })
 }
 
 pub(crate) fn list_sessions(
@@ -170,6 +182,8 @@ fn spawn_acp(
         transcript_watch: None,
         models: Vec::new(),
         model_set_requests: Vec::new(),
+        pending_model_change: None,
+        status: ModelStatus::default(),
     })
 }
 
@@ -211,7 +225,7 @@ impl AgyAgent {
         cwd: &Path,
         resume_id: Option<&str>,
         backend: &AgentBackend,
-    ) -> Result<Vec<Message>, AgentError> {
+    ) -> Result<Startup, AgentError> {
         self.initialize_handshake(Some(backend), None).await?;
         let cwd_str = cwd.to_string_lossy();
         match resume_id {
@@ -234,7 +248,11 @@ impl AgyAgent {
                     .ok_or_else(|| anyhow!("agy did not return a sessionId"))?;
                 self.session_id = session_id.to_owned();
                 self.models = parse_agy_models(&response);
-                Ok(Vec::new())
+                let status = parse_agy_status(&response);
+                Ok(Startup {
+                    messages: Vec::new(),
+                    status,
+                })
             }
             Some(target_id) => {
                 self.session_id = target_id.to_owned();
@@ -261,7 +279,12 @@ impl AgyAgent {
                     bail!("agy opened a different session; the original chat has been kept");
                 }
                 self.session_id = loaded_id.to_owned();
-                Ok(history.finish())
+                self.models = parse_agy_models(&response);
+                let status = parse_agy_status(&response);
+                Ok(Startup {
+                    messages: history.finish(),
+                    status,
+                })
             }
         }
     }
@@ -522,6 +545,19 @@ impl AgyAgent {
                         {
                             return Ok(());
                         }
+                    } else if update["sessionUpdate"].as_str() == Some("config_option_update") {
+                        let status = parse_agy_status(update);
+                        self.status = status.clone();
+                        let event = match self.pending_model_change.take() {
+                            Some(request_id) => AgentEvent::ModelChanged {
+                                request_id,
+                                result: Ok(status),
+                            },
+                            None => AgentEvent::ModelStatusChanged(status),
+                        };
+                        if backend.events.try_send(event).is_err() {
+                            return Ok(());
+                        }
                     } else if let Some(active) = &mut self.active
                         && !active.response_received
                     {
@@ -538,16 +574,20 @@ impl AgyAgent {
                         .iter()
                         .position(|(rpc_id, _, _)| *rpc_id == id)
                     {
-                        let (_, request_id, model) = self.model_set_requests.remove(index);
-                        if backend
-                            .events
-                            .try_send(AgentEvent::ModelChanged {
-                                request_id,
-                                result: result.map(|_| model),
-                            })
-                            .is_err()
-                        {
-                            return Ok(());
+                        let (_, request_id, _model) = self.model_set_requests.remove(index);
+                        if let Err(error) = result {
+                            if backend
+                                .events
+                                .try_send(AgentEvent::ModelChanged {
+                                    request_id,
+                                    result: Err(error),
+                                })
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        } else {
+                            self.pending_model_change = Some(request_id);
                         }
                         continue;
                     }
@@ -636,6 +676,57 @@ fn parse_agy_models(response: &Value) -> Vec<ModelChoice> {
             })
         })
         .collect()
+}
+
+fn parse_agy_status(response: &Value) -> ModelStatus {
+    let config_options = response
+        .get("configOptions")
+        .and_then(Value::as_array);
+    let option = |id: &str, category: &str| {
+        config_options.into_iter().flatten().find(|option| {
+            option.get("id").and_then(Value::as_str) == Some(id)
+                || option.get("category").and_then(Value::as_str) == Some(category)
+        })
+    };
+    let option_label = |option: &Value| {
+        let current = option
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())?;
+        let label = option
+            .get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|choice| choice.get("value").and_then(Value::as_str) == Some(current))
+            .and_then(|choice| choice.get("name"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(current);
+        Some((current.to_owned(), label.to_owned()))
+    };
+
+    let model = option("model", "model").and_then(|option| {
+        let (id, label) = option_label(option)?;
+        let id = response
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            .filter(|current| !current.is_empty())
+            .unwrap_or(&id)
+            .to_owned();
+        Some(ModelChoice { id, label })
+    }).or_else(|| {
+        let current = response
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)?;
+        parse_agy_models(response)
+            .into_iter()
+            .find(|model| model.id == current)
+    });
+    let effort = option("thought_level", "thought_level")
+        .and_then(option_label)
+        .map(|(_, label)| label);
+    ModelStatus { model, effort }
 }
 
 fn decode_context_usage(update: &Value) -> Option<ContextUsage> {
@@ -938,11 +1029,12 @@ while IFS= read -r request; do
       printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
       ;;
     *'"method":"session/new"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"session-1","models":{"availableModels":[{"modelId":"model-a","name":"Model A"},{"modelId":"model-b","name":"Model B"}],"currentModelId":"model-a"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"session-1","models":{"availableModels":[{"modelId":"model-a","name":"Model A"},{"modelId":"model-b","name":"Model B"}],"currentModelId":"model-a"},"configOptions":[{"id":"model","category":"model","currentValue":"model-a","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]},{"id":"thought_level","category":"thought_level","currentValue":"off","options":[{"value":"off","name":"Off"},{"value":"high","name":"High"}]}]}}'
       ;;
     *'"method":"session/set_model"'*)
       printf '%s' "$request" > "$dir/set_model.json"
       printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","category":"model","currentValue":"model-b","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"off","name":"Off"},{"value":"high","name":"High"}]}]}}}'
       ;;
     *'"method":"session/prompt"'*)
       printf '%s' "$request" > "$dir/session_prompt.json"
@@ -1034,7 +1126,16 @@ done
             panic!("expected ModelChanged");
         };
         assert_eq!(request_id, 22);
-        assert_eq!(result.unwrap(), chosen);
+        assert_eq!(
+            result.unwrap(),
+            ModelStatus {
+                model: Some(ModelChoice {
+                    id: "model-b".into(),
+                    label: "Model B".into(),
+                }),
+                effort: Some("High".into()),
+            }
+        );
 
         let recorded: Value =
             serde_json::from_str(&wait_for_file(&ws.dir.join("set_model.json"))).unwrap();

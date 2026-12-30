@@ -45,7 +45,11 @@ fn hooks_with_chats(
                 .expect("unexpected extra chat connection");
             let (agent, backend) = agent::channel();
             backends_for_hook.lock().unwrap().push(backend);
-            Ok(OpenedChat { agent, messages })
+            Ok(OpenedChat {
+                agent,
+                messages,
+                status: Default::default(),
+            })
         }),
         ..HeadlessHooks::default()
     };

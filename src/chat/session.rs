@@ -5,8 +5,8 @@ use gpui_kit::{
 };
 
 use crate::agent::{
-    AgentCommand, AgentError, AgentEvent, AgentKind, ContextUsage, Message, ModelChoice, OpenedChat,
-    PromptRequest,
+    AgentCommand, AgentError, AgentEvent, AgentKind, ContextUsage, Message, ModelChoice, ModelStatus,
+    OpenedChat, PromptRequest,
 };
 
 #[derive(Debug)]
@@ -39,7 +39,7 @@ pub(crate) struct ChatSession {
     pub(super) activity: Option<String>,
     pub(super) context_usage: Option<ContextUsage>,
     model: Option<ModelChoice>,
-    model_known: bool,
+    effort: Option<String>,
     model_editable: bool,
     model_list: ModelListState,
     model_apply: ModelApplyState,
@@ -74,6 +74,7 @@ impl ChatSession {
         let OpenedChat {
             mut agent,
             messages,
+            status,
         } = opened;
         let events = agent.take_results().expect("session owns agent events");
         const MAX_COALESCED_DELTAS: usize = 64;
@@ -127,8 +128,8 @@ impl ChatSession {
             draft: "".into(),
             activity: None,
             context_usage: None,
-            model: None,
-            model_known: new_session,
+            model: status.model,
+            effort: status.effort,
             model_editable: new_session && !prompt_sent,
             model_list: ModelListState::Idle,
             model_apply: ModelApplyState::Idle,
@@ -174,12 +175,16 @@ impl ChatSession {
     }
 
     pub(crate) fn model_status(&self) -> Option<String> {
-        self.model_known.then(|| {
-            self.model
-                .as_ref()
-                .map(|model| format!("Model: {}", model.label))
-                .unwrap_or_else(|| "Model: Default".into())
+        let model = self.model.as_ref()?;
+        Some(match &self.effort {
+            Some(effort) => format!("Model: {} · {}", model.label, effort),
+            None => format!("Model: {}", model.label),
         })
+    }
+
+    fn set_model_status(&mut self, status: ModelStatus) {
+        self.model = status.model;
+        self.effort = status.effort;
     }
 
     pub(crate) fn model_list_state(&self) -> &ModelListState {
@@ -357,14 +362,18 @@ impl ChatSession {
                     ModelApplyState::Applying { request_id: current, .. } if current == request_id
                 ) {
                     match result {
-                        Ok(model) => {
-                            self.model = Some(model);
+                        Ok(status) => {
+                            self.set_model_status(status);
                             self.model_apply = ModelApplyState::Applied;
                         }
                         Err(error) => self.model_apply = ModelApplyState::Failed(error),
                     }
                     cx.notify();
                 }
+            }
+            AgentEvent::ModelStatusChanged(status) => {
+                self.set_model_status(status);
+                cx.notify();
             }
             AgentEvent::Error(error) => {
                 let message = error.to_string();

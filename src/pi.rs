@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::agent::{
     self, AgentBackend, AgentCommand, AgentError, AgentEvent, ChatStart, ContextUsage, Message,
-    ModelChoice, OpenedChat, PromptRequest, ResumeTarget,
+    ModelChoice, ModelStatus, OpenedChat, PromptRequest, ResumeTarget,
     rpc::{LineTransport, OPEN_TIMEOUT},
 };
 
@@ -112,6 +112,10 @@ impl PiResponse {
 #[serde(rename_all = "camelCase")]
 struct SessionState {
     session_id: String,
+    #[serde(default)]
+    model: Option<PiModel>,
+    #[serde(default)]
+    thinking_level: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -287,6 +291,13 @@ struct PiCodingAgent {
     cancelling: Option<CancelState>,
     model_list_requests: Vec<(String, u64)>,
     model_set_requests: Vec<(String, u64, ModelChoice)>,
+    model_status_requests: Vec<(String, u64, ModelChoice)>,
+    effort: Option<String>,
+}
+
+struct Startup {
+    messages: Vec<Message>,
+    status: ModelStatus,
 }
 
 enum ActiveRequest {
@@ -359,6 +370,8 @@ pub(crate) fn connect(
         cancelling: None,
         model_list_requests: Vec::new(),
         model_set_requests: Vec::new(),
+        model_status_requests: Vec::new(),
+        effort: None,
     };
 
     let (agent, backend) = agent::channel();
@@ -366,13 +379,14 @@ pub(crate) fn connect(
     thread::Builder::new()
         .name("pi-rpc".into())
         .spawn(move || {
-            let history = match expected_session {
+            let startup = match expected_session {
                 Some(id) => block_on(pi.load_history(&id, &backend)),
-                None => Ok(Vec::new()),
+                None => block_on(pi.load_initial_state(&backend)),
             };
-            match history {
-                Ok(messages) => {
-                    if ready.send(Ok(messages)).is_ok() {
+            match startup {
+                Ok(Startup { messages, status }) => {
+                    pi.effort = status.effort.clone();
+                    if ready.send(Ok(Startup { messages, status })).is_ok() {
                         pi.run(backend);
                     }
                 }
@@ -382,18 +396,64 @@ pub(crate) fn connect(
             }
         })?;
     // Dropping `agent` on timeout cancels the handshake and its child process.
-    let messages = initialized
+    let Startup { messages, status } = initialized
         .recv_timeout(OPEN_TIMEOUT)
         .context("Timed out or disconnected while opening the pi session")??;
-    Ok(OpenedChat { agent, messages })
+    Ok(OpenedChat {
+        agent,
+        messages,
+        status,
+    })
+}
+
+fn model_status_from_state(state: &SessionState) -> ModelStatus {
+    let model = state.model.as_ref().map(|model| {
+        let name = if model.name.is_empty() {
+            &model.id
+        } else {
+            &model.name
+        };
+        ModelChoice {
+            id: format!("{}/{}", model.provider, model.id),
+            label: format!("{} · {}", model.provider, name),
+        }
+    });
+    ModelStatus {
+        model,
+        effort: state.thinking_level.clone(),
+    }
 }
 
 impl PiCodingAgent {
+    async fn load_initial_state(
+        &mut self,
+        backend: &AgentBackend,
+    ) -> Result<Startup, AgentError> {
+        let status = self.read_session_state(backend).await?;
+        Ok(Startup {
+            messages: Vec::new(),
+            status,
+        })
+    }
+
+    async fn read_session_state(
+        &mut self,
+        backend: &AgentBackend,
+    ) -> Result<ModelStatus, AgentError> {
+        let id = self.next_id();
+        self.write_record(&PiOutgoingRecord::GetState { id: id.clone() })?;
+        let PiResponse::GetState(response) = self.read_response(&id, backend).await? else {
+            bail!("Unexpected pi response while opening the session");
+        };
+        let state = response.result.map_err(|error| anyhow!(error))?;
+        Ok(model_status_from_state(&state))
+    }
+
     async fn load_history(
         &mut self,
         expected_id: &str,
         backend: &AgentBackend,
-    ) -> Result<Vec<Message>, AgentError> {
+    ) -> Result<Startup, AgentError> {
         let id = self.next_id();
         self.write_record(&PiOutgoingRecord::GetState { id: id.clone() })?;
         let PiResponse::GetState(response) = self.read_response(&id, backend).await? else {
@@ -403,15 +463,17 @@ impl PiCodingAgent {
         if state.session_id != expected_id {
             bail!("pi opened a different session; the original chat has been kept");
         }
+        let status = model_status_from_state(&state);
         let id = self.next_id();
         self.write_record(&PiOutgoingRecord::GetEntries { id: id.clone() })?;
         let PiResponse::GetEntries(response) = self.read_response(&id, backend).await? else {
             bail!("Unexpected pi response while loading session history");
         };
-        response
+        let messages = response
             .result
             .map_err(|error| anyhow!(error))?
-            .into_messages()
+            .into_messages()?;
+        Ok(Startup { messages, status })
     }
 
     async fn read_response(
@@ -553,7 +615,7 @@ impl PiCodingAgent {
             {
                 return Ok(());
             }
-            if let Some(event) = self.handle_model_response(&record)
+            if let Some(event) = self.handle_model_response(&record)?
                 && backend.events.try_send(event).is_err()
             {
                 return Ok(());
@@ -692,17 +754,25 @@ impl PiCodingAgent {
         Ok(())
     }
 
-    fn handle_model_response(&mut self, record: &PiIncomingRecord) -> Option<AgentEvent> {
+    fn handle_model_response(
+        &mut self,
+        record: &PiIncomingRecord,
+    ) -> Result<Option<AgentEvent>, AgentError> {
         let PiIncomingRecord::Response(response) = record else {
-            return None;
+            return Ok(None);
         };
         match response {
             PiResponse::GetAvailableModels(response) => {
-                let id = response.id.as_deref()?;
-                let index = self
+                let Some(id) = response.id.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(index) = self
                     .model_list_requests
                     .iter()
-                    .position(|(rpc_id, _)| rpc_id == id)?;
+                    .position(|(rpc_id, _)| rpc_id == id)
+                else {
+                    return Ok(None);
+                };
                 let (_, request_id) = self.model_list_requests.remove(index);
                 let result = response
                     .result
@@ -726,22 +796,60 @@ impl PiCodingAgent {
                             .collect()
                     })
                     .map_err(|error| error.clone());
-                Some(AgentEvent::ModelsListed { request_id, result })
+                Ok(Some(AgentEvent::ModelsListed { request_id, result }))
             }
             PiResponse::SetModel(response) => {
-                let id = response.id.as_deref()?;
-                let index = self
+                let Some(id) = response.id.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(index) = self
                     .model_set_requests
                     .iter()
-                    .position(|(rpc_id, _, _)| rpc_id == id)?;
-                let (_, request_id, model) = self.model_set_requests.remove(index);
-                let result = match &response.result {
-                    Ok(_) => Ok(model),
-                    Err(error) => Err(error.clone()),
+                    .position(|(rpc_id, _, _)| rpc_id == id)
+                else {
+                    return Ok(None);
                 };
-                Some(AgentEvent::ModelChanged { request_id, result })
+                let (_, request_id, model) = self.model_set_requests.remove(index);
+                if let Err(error) = &response.result {
+                    return Ok(Some(AgentEvent::ModelChanged {
+                        request_id,
+                        result: Err(error.clone()),
+                    }));
+                }
+                let state_id = self.next_id();
+                self.write_record(&PiOutgoingRecord::GetState {
+                    id: state_id.clone(),
+                })?;
+                self.model_status_requests
+                    .push((state_id, request_id, model));
+                Ok(None)
             }
-            _ => None,
+            PiResponse::GetState(response) => {
+                let Some(id) = response.id.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(index) = self
+                    .model_status_requests
+                    .iter()
+                    .position(|(rpc_id, _, _)| rpc_id == id)
+                else {
+                    return Ok(None);
+                };
+                let (_, request_id, model) = self.model_status_requests.remove(index);
+                let result = match &response.result {
+                    Ok(state) => {
+                        let status = model_status_from_state(state);
+                        self.effort = status.effort.clone();
+                        Ok(status)
+                    }
+                    Err(_) => Ok(ModelStatus {
+                        model: Some(model),
+                        effort: self.effort.clone(),
+                    }),
+                };
+                Ok(Some(AgentEvent::ModelChanged { request_id, result }))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -980,14 +1088,27 @@ mod tests {
 
     const FAKE_PI: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
+provider=prov-a
+model_id=model-a
+model_name='Model A'
+effort=off
 while IFS= read -r request; do
   id=$(printf '%s\n' "$request" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$request" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"type":"response","command":"get_state","id":"'"$id"'","success":true,"data":{"sessionId":"session-1","model":{"id":"'"$model_id"'","name":"'"$model_name"'","provider":"'"$provider"'"},"thinkingLevel":"'"$effort"'"}}'
+      ;;
     *'"type":"get_available_models"'*)
       printf '%s\n' '{"type":"response","command":"get_available_models","id":"'"$id"'","success":true,"data":{"models":[{"id":"model-a","name":"Model A","provider":"prov-a"},{"id":"model-b","name":"Model B","provider":"prov-b"}]}}'
       ;;
     *'"type":"set_model"'*)
       printf '%s' "$request" > "$dir/set_model.json"
+      provider=$(printf '%s\n' "$request" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')
+      model_id=$(printf '%s\n' "$request" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
+      case "$model_id" in
+        model-b) model_name='Model B'; effort=high ;;
+        *) model_name='Model A'; effort=off ;;
+      esac
       printf '%s\n' '{"type":"response","command":"set_model","id":"'"$id"'","success":true,"data":{}}'
       ;;
     *'"type":"prompt"'*)
@@ -1070,7 +1191,13 @@ done
             panic!("expected ModelChanged");
         };
         assert_eq!(request_id, 8);
-        assert_eq!(result.unwrap(), chosen);
+        assert_eq!(
+            result.unwrap(),
+            ModelStatus {
+                model: Some(chosen),
+                effort: Some("high".into()),
+            }
+        );
 
         let recorded: Value =
             serde_json::from_str(&wait_for_file(&ws.dir.join("set_model.json"))).unwrap();
