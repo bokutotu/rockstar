@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::agent::{
     self, AgentBackend, AgentCommand, AgentError, AgentEvent, ChatStart, ContextUsage, Message,
-    OpenedChat, PromptRequest, ResumeTarget,
+    ModelChoice, OpenedChat, PromptRequest, ResumeTarget,
     rpc::{LineTransport, OPEN_TIMEOUT},
 };
 
@@ -31,6 +31,13 @@ enum PiOutgoingRecord {
     GetState { id: String },
     GetEntries { id: String },
     GetSessionStats { id: String },
+    GetAvailableModels { id: String },
+    SetModel {
+        id: String,
+        provider: String,
+        #[serde(rename = "modelId")]
+        model_id: String,
+    },
     ExtensionUiResponse { id: String, cancelled: bool },
 }
 
@@ -79,6 +86,8 @@ enum PiResponse {
     GetEntries(CommandResponse<SessionEntries>),
     // Optional status data must not break the chat if its payload is invalid.
     GetSessionStats(WireCommandResponse<serde_json::Value>),
+    GetAvailableModels(CommandResponse<PiAvailableModels>),
+    SetModel(CommandResponse<Value>),
     #[serde(other)]
     Other,
 }
@@ -92,6 +101,8 @@ impl PiResponse {
             Self::GetState(response) => response.id.as_deref(),
             Self::GetEntries(response) => response.id.as_deref(),
             Self::GetSessionStats(response) => response.id.as_deref(),
+            Self::GetAvailableModels(response) => response.id.as_deref(),
+            Self::SetModel(response) => response.id.as_deref(),
             Self::Other => None,
         }
     }
@@ -101,6 +112,19 @@ impl PiResponse {
 #[serde(rename_all = "camelCase")]
 struct SessionState {
     session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PiAvailableModels {
+    models: Vec<PiModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PiModel {
+    id: String,
+    #[serde(default)]
+    name: String,
+    provider: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,6 +285,8 @@ struct PiCodingAgent {
     queued: VecDeque<PromptRequest>,
     active: Option<ActiveRequest>,
     cancelling: Option<CancelState>,
+    model_list_requests: Vec<(String, u64)>,
+    model_set_requests: Vec<(String, u64, ModelChoice)>,
 }
 
 enum ActiveRequest {
@@ -331,6 +357,8 @@ pub(crate) fn connect(
         queued: VecDeque::new(),
         active: None,
         cancelling: None,
+        model_list_requests: Vec::new(),
+        model_set_requests: Vec::new(),
     };
 
     let (agent, backend) = agent::channel();
@@ -444,6 +472,7 @@ impl PiCodingAgent {
                 Err(TryRecvError::Empty) => {
                     if self.active.is_none()
                         && self.cancelling.is_none()
+                        && self.model_set_requests.is_empty()
                         && let Some(prompt) = self.queued.pop_front()
                     {
                         // Pi can spend minutes compacting before it echoes the user message.
@@ -475,6 +504,29 @@ impl PiCodingAgent {
                     self.queued.push_back(prompt);
                     continue;
                 }
+                Incoming::Command(Ok(AgentCommand::ListModels { request_id })) => {
+                    let id = self.next_id();
+                    self.write_record(&PiOutgoingRecord::GetAvailableModels { id: id.clone() })?;
+                    self.model_list_requests.push((id, request_id));
+                    continue;
+                }
+                Incoming::Command(Ok(AgentCommand::SetModel { request_id, model })) => {
+                    let Some((provider, model_id)) = model.id.split_once('/') else {
+                        let _ = backend.events.try_send(AgentEvent::ModelChanged {
+                            request_id,
+                            result: Err(format!("Unsupported pi model id: {}", model.id)),
+                        });
+                        continue;
+                    };
+                    let id = self.next_id();
+                    self.write_record(&PiOutgoingRecord::SetModel {
+                        id: id.clone(),
+                        provider: provider.to_owned(),
+                        model_id: model_id.to_owned(),
+                    })?;
+                    self.model_set_requests.push((id, request_id, model));
+                    continue;
+                }
                 Incoming::Command(Ok(AgentCommand::Cancel)) => {
                     if self.cancelling.is_none() {
                         let pending = self.queued.drain(..).map(|prompt| prompt.text).collect();
@@ -497,6 +549,11 @@ impl PiCodingAgent {
                 self.context_dirty = true;
             }
             if let Some(event) = decode_event(&record)
+                && backend.events.try_send(event).is_err()
+            {
+                return Ok(());
+            }
+            if let Some(event) = self.handle_model_response(&record)
                 && backend.events.try_send(event).is_err()
             {
                 return Ok(());
@@ -633,6 +690,59 @@ impl PiCodingAgent {
             _ => {}
         }
         Ok(())
+    }
+
+    fn handle_model_response(&mut self, record: &PiIncomingRecord) -> Option<AgentEvent> {
+        let PiIncomingRecord::Response(response) = record else {
+            return None;
+        };
+        match response {
+            PiResponse::GetAvailableModels(response) => {
+                let id = response.id.as_deref()?;
+                let index = self
+                    .model_list_requests
+                    .iter()
+                    .position(|(rpc_id, _)| rpc_id == id)?;
+                let (_, request_id) = self.model_list_requests.remove(index);
+                let result = response
+                    .result
+                    .as_ref()
+                    .map(|available| {
+                        available
+                            .models
+                            .iter()
+                            .map(|model| ModelChoice {
+                                id: format!("{}/{}", model.provider, model.id),
+                                label: format!(
+                                    "{} · {}",
+                                    model.provider,
+                                    if model.name.is_empty() {
+                                        &model.id
+                                    } else {
+                                        &model.name
+                                    }
+                                ),
+                            })
+                            .collect()
+                    })
+                    .map_err(|error| error.clone());
+                Some(AgentEvent::ModelsListed { request_id, result })
+            }
+            PiResponse::SetModel(response) => {
+                let id = response.id.as_deref()?;
+                let index = self
+                    .model_set_requests
+                    .iter()
+                    .position(|(rpc_id, _, _)| rpc_id == id)?;
+                let (_, request_id, model) = self.model_set_requests.remove(index);
+                let result = match &response.result {
+                    Ok(_) => Ok(model),
+                    Err(error) => Err(error.clone()),
+                };
+                Some(AgentEvent::ModelChanged { request_id, result })
+            }
+            _ => None,
+        }
     }
 
     fn request_context_usage(&mut self) -> Result<(), AgentError> {
@@ -851,4 +961,139 @@ fn message_text(blocks: &[ContentBlock]) -> String {
             ContentBlock::Other => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt as _,
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+    use crate::{
+        agent::{ModelChoice, PromptRequest},
+        test_support::TempWorkspace,
+    };
+
+    const FAKE_PI: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+while IFS= read -r request; do
+  id=$(printf '%s\n' "$request" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$request" in
+    *'"type":"get_available_models"'*)
+      printf '%s\n' '{"type":"response","command":"get_available_models","id":"'"$id"'","success":true,"data":{"models":[{"id":"model-a","name":"Model A","provider":"prov-a"},{"id":"model-b","name":"Model B","provider":"prov-b"}]}}'
+      ;;
+    *'"type":"set_model"'*)
+      printf '%s' "$request" > "$dir/set_model.json"
+      printf '%s\n' '{"type":"response","command":"set_model","id":"'"$id"'","success":true,"data":{}}'
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s' "$request" > "$dir/prompt.json"
+      ;;
+  esac
+done
+"#;
+
+    fn fake_pi(ws: &TempWorkspace) -> std::path::PathBuf {
+        let executable = ws.write("pi", FAKE_PI);
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        executable
+    }
+
+    fn next_event(events: &async_channel::Receiver<AgentEvent>) -> AgentEvent {
+        let events = events.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(events.recv_blocking());
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for pi event")
+            .expect("pi event channel closed")
+    }
+
+    fn wait_for_file(path: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(contents) = fs::read_to_string(path)
+                && !contents.is_empty()
+            {
+                return contents;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {}", path.display());
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn model_commands_map_to_pi_rpc() {
+        let ws = TempWorkspace::new("pi-models");
+        let executable = fake_pi(&ws);
+        let OpenedChat { mut agent, .. } =
+            connect(&ws.dir, Command::new(executable), ChatStart::New).unwrap();
+        let commands = agent.command_sender();
+        let events = agent.take_results().unwrap();
+
+        commands
+            .try_send(AgentCommand::ListModels { request_id: 7 })
+            .unwrap();
+        let AgentEvent::ModelsListed { request_id, result } = next_event(&events) else {
+            panic!("expected ModelsListed");
+        };
+        assert_eq!(request_id, 7);
+        let models = result.unwrap();
+        assert_eq!(
+            models,
+            vec![
+                ModelChoice {
+                    id: "prov-a/model-a".into(),
+                    label: "prov-a · Model A".into(),
+                },
+                ModelChoice {
+                    id: "prov-b/model-b".into(),
+                    label: "prov-b · Model B".into(),
+                },
+            ]
+        );
+
+        let chosen = models[1].clone();
+        commands
+            .try_send(AgentCommand::SetModel {
+                request_id: 8,
+                model: chosen.clone(),
+            })
+            .unwrap();
+        let AgentEvent::ModelChanged { request_id, result } = next_event(&events) else {
+            panic!("expected ModelChanged");
+        };
+        assert_eq!(request_id, 8);
+        assert_eq!(result.unwrap(), chosen);
+
+        let recorded: Value =
+            serde_json::from_str(&wait_for_file(&ws.dir.join("set_model.json"))).unwrap();
+        assert_eq!(recorded["type"], "set_model");
+        assert_eq!(recorded["provider"], "prov-b");
+        assert_eq!(recorded["modelId"], "model-b");
+    }
+
+    #[test]
+    fn default_pi_session_does_not_send_a_model() {
+        let ws = TempWorkspace::new("pi-model-default");
+        let executable = fake_pi(&ws);
+        let OpenedChat { agent, .. } =
+            connect(&ws.dir, Command::new(executable), ChatStart::New).unwrap();
+        agent
+            .command_sender()
+            .try_send(AgentCommand::Prompt(PromptRequest {
+                text: "hello".into(),
+            }))
+            .unwrap();
+        let prompt: Value =
+            serde_json::from_str(&wait_for_file(&ws.dir.join("prompt.json"))).unwrap();
+        assert_eq!(prompt["message"], "hello");
+        assert!(!ws.dir.join("set_model.json").exists());
+    }
 }

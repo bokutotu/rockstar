@@ -5,5 +5,5 @@ mod message;
 mod session;
 mod view;
 
-pub(crate) use session::ChatSession;
+pub(crate) use session::{ChatSession, ModelApplyState, ModelListState};
 pub(crate) use view::ChatPane;

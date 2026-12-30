@@ -351,6 +351,12 @@ impl CommandPaletteView {
                 tab.update(cx, |tab, cx| tab.open_resume(window, cx));
                 return;
             }
+            "model" => {
+                // Replace the palette dialog before opening the model picker.
+                window.close_dialog(cx);
+                tab.update(cx, |tab, cx| tab.open_model_picker(window, cx));
+                return;
+            }
             "term" => {
                 // Dismiss before opening: an existing terminal can enter Insert
                 // immediately without the palette resetting it to Normal.

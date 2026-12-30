@@ -10,6 +10,7 @@ const COMMAND_NAMES: &[&str] = &[
     "diffunstaged",
     "e!",
     "markdown",
+    "model",
     "new",
     "noh",
     "nohlsearch",

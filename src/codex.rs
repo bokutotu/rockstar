@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     self, AgentBackend, AgentCommand, AgentError, AgentEvent, ChatStart, ContextUsage, Message,
-    OpenedChat, PromptRequest, ResumeTarget, SavedSession,
+    ModelChoice, OpenedChat, PromptRequest, ResumeTarget, SavedSession,
     rpc::{
         JsonRpcFrame as IncomingFrame, LIST_TIMEOUT, LineTransport, OPEN_TIMEOUT, ServerReply,
         parse_jsonrpc_frame, send_jsonrpc_notification, send_jsonrpc_reply, send_jsonrpc_request,
@@ -30,6 +30,14 @@ struct CodexAgent {
     thread_id: String,
     queued: VecDeque<PromptRequest>,
     active: Option<ActiveTurn>,
+    selected_model: Option<ModelChoice>,
+    pending_model_lists: Vec<PendingModelList>,
+}
+
+struct PendingModelList {
+    rpc_id: u64,
+    request_id: u64,
+    models: Vec<ModelChoice>,
 }
 
 struct ActiveTurn {
@@ -183,6 +191,8 @@ fn spawn_app_server(
         thread_id: String::new(),
         queued: VecDeque::new(),
         active: None,
+        selected_model: None,
+        pending_model_lists: Vec::new(),
     })
 }
 
@@ -435,6 +445,30 @@ impl CodexAgent {
                     self.queued.push_back(prompt);
                     continue;
                 }
+                Incoming::Command(Ok(AgentCommand::ListModels { request_id })) => {
+                    let id = self.next_id();
+                    self.send_request(id, "model/list", json!({ "limit": 100 }))?;
+                    self.pending_model_lists.push(PendingModelList {
+                        rpc_id: id,
+                        request_id,
+                        models: Vec::new(),
+                    });
+                    continue;
+                }
+                Incoming::Command(Ok(AgentCommand::SetModel { request_id, model })) => {
+                    self.selected_model = Some(model.clone());
+                    if backend
+                        .events
+                        .try_send(AgentEvent::ModelChanged {
+                            request_id,
+                            result: Ok(model),
+                        })
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 Incoming::Command(Ok(AgentCommand::Cancel)) => {
                     let pending = self.queued.drain(..).map(|prompt| prompt.text).collect();
                     agent::return_pending_prompts(backend, pending);
@@ -482,6 +516,55 @@ impl CodexAgent {
                     }
                 }
                 IncomingFrame::Response { id, result } => {
+                    if let Some(index) = self
+                        .pending_model_lists
+                        .iter()
+                        .position(|pending| pending.rpc_id == id)
+                    {
+                        let mut pending = self.pending_model_lists.remove(index);
+                        match result {
+                            Ok(value) => {
+                                pending.models.extend(parse_codex_models(&value));
+                                let cursor = value
+                                    .get("nextCursor")
+                                    .and_then(Value::as_str)
+                                    .filter(|cursor| !cursor.is_empty())
+                                    .map(str::to_owned);
+                                if let Some(cursor) = cursor {
+                                    let next_id = self.next_id();
+                                    self.send_request(
+                                        next_id,
+                                        "model/list",
+                                        json!({ "limit": 100, "cursor": cursor }),
+                                    )?;
+                                    pending.rpc_id = next_id;
+                                    self.pending_model_lists.push(pending);
+                                } else if backend
+                                    .events
+                                    .try_send(AgentEvent::ModelsListed {
+                                        request_id: pending.request_id,
+                                        result: Ok(pending.models),
+                                    })
+                                    .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            Err(error) => {
+                                if backend
+                                    .events
+                                    .try_send(AgentEvent::ModelsListed {
+                                        request_id: pending.request_id,
+                                        result: Err(error),
+                                    })
+                                    .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if self
                         .active
                         .as_ref()
@@ -536,20 +619,20 @@ impl CodexAgent {
         let _ = backend
             .events
             .try_send(AgentEvent::UserMessage(prompt.text.clone()));
-        self.send_request(
-            id,
-            "turn/start",
-            json!({
-                "threadId": self.thread_id,
-                "input": [{
-                    "type": "text",
-                    "text": prompt.text,
-                    "text_elements": [],
-                }],
-                "approvalPolicy": "never",
-                "sandboxPolicy": { "type": "dangerFullAccess" },
-            }),
-        )?;
+        let mut params = json!({
+            "threadId": self.thread_id,
+            "input": [{
+                "type": "text",
+                "text": prompt.text,
+                "text_elements": [],
+            }],
+            "approvalPolicy": "never",
+            "sandboxPolicy": { "type": "dangerFullAccess" },
+        });
+        if let Some(model) = &self.selected_model {
+            params["model"] = json!(model.id);
+        }
+        self.send_request(id, "turn/start", params)?;
         self.active = Some(ActiveTurn::new(id));
         Ok(())
     }
@@ -601,6 +684,33 @@ impl CodexAgent {
     fn send_reply(&mut self, id: Value, reply: ServerReply) -> Result<(), AgentError> {
         send_jsonrpc_reply(&mut self.transport, id, reply)
     }
+}
+
+fn parse_codex_models(response: &Value) -> Vec<ModelChoice> {
+    response
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            if model.get("hidden").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let id = model
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())?;
+            let label = model
+                .get("displayName")
+                .and_then(Value::as_str)
+                .filter(|label| !label.is_empty())
+                .unwrap_or(id);
+            Some(ModelChoice {
+                id: id.to_owned(),
+                label: label.to_owned(),
+            })
+        })
+        .collect()
 }
 
 fn notification_matches_thread(params: &Value, thread_id: &str) -> bool {
@@ -901,4 +1011,158 @@ fn parse_thread_list(response: &Value, root: &Path) -> Result<Vec<SavedSession>,
 
 fn cwd_belongs_to(raw_cwd: &str, root: &Path) -> bool {
     agent::path_belongs_to(Path::new(raw_cwd), root)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        ffi::OsString,
+        fs,
+        os::unix::fs::PermissionsExt as _,
+        path::Path,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+    use crate::{
+        agent::{ModelChoice, PromptRequest},
+        devshell::{EnvMap, ResolutionOutcome},
+        test_support::TempWorkspace,
+    };
+
+    const FAKE_CODEX: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+while IFS= read -r request; do
+  id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$request" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"thread":{"id":"thread-1"}}}'
+      ;;
+    *'"method":"model/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"data":[{"id":"model-a","displayName":"Model A","hidden":false},{"id":"model-b","displayName":"Model B"},{"id":"secret","displayName":"Secret","hidden":true}],"nextCursor":null}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s' "$request" > "$dir/turn_start.json"
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"turn":{"id":"turn-1"}}}'
+      ;;
+  esac
+done
+"#;
+
+    fn fake_env(ws: &TempWorkspace) -> ResolutionOutcome {
+        let executable = ws.write("codex", FAKE_CODEX);
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = format!(
+            "{}:{}",
+            ws.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        ResolutionOutcome::Activated(Arc::new(EnvMap::from_pairs(vec![(
+            OsString::from("PATH"),
+            OsString::from(path),
+        )])))
+    }
+
+    fn next_event(events: &async_channel::Receiver<AgentEvent>) -> AgentEvent {
+        let events = events.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(events.recv_blocking());
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for codex event")
+            .expect("codex event channel closed")
+    }
+
+    fn wait_for_file(path: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(contents) = fs::read_to_string(path)
+                && !contents.is_empty()
+            {
+                return contents;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {}", path.display());
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn model_commands_map_to_codex_rpc() {
+        let ws = TempWorkspace::new("codex-models");
+        let env = fake_env(&ws);
+        let OpenedChat { mut agent, .. } = connect(&ws.dir, &env, ChatStart::New).unwrap();
+        let commands = agent.command_sender();
+        let events = agent.take_results().unwrap();
+
+        commands
+            .try_send(AgentCommand::ListModels { request_id: 11 })
+            .unwrap();
+        let AgentEvent::ModelsListed { request_id, result } = next_event(&events) else {
+            panic!("expected ModelsListed");
+        };
+        assert_eq!(request_id, 11);
+        assert_eq!(
+            result.unwrap(),
+            vec![
+                ModelChoice {
+                    id: "model-a".into(),
+                    label: "Model A".into(),
+                },
+                ModelChoice {
+                    id: "model-b".into(),
+                    label: "Model B".into(),
+                },
+            ]
+        );
+
+        let chosen = ModelChoice {
+            id: "model-b".into(),
+            label: "Model B".into(),
+        };
+        commands
+            .try_send(AgentCommand::SetModel {
+                request_id: 12,
+                model: chosen.clone(),
+            })
+            .unwrap();
+        let AgentEvent::ModelChanged { request_id, result } = next_event(&events) else {
+            panic!("expected ModelChanged");
+        };
+        assert_eq!(request_id, 12);
+        assert_eq!(result.unwrap(), chosen);
+
+        commands
+            .try_send(AgentCommand::Prompt(PromptRequest {
+                text: "hello".into(),
+            }))
+            .unwrap();
+        let recorded: Value =
+            serde_json::from_str(&wait_for_file(&ws.dir.join("turn_start.json"))).unwrap();
+        assert_eq!(recorded["method"], "turn/start");
+        assert_eq!(recorded["params"]["model"], "model-b");
+        assert_eq!(recorded["params"]["threadId"], "thread-1");
+    }
+
+    #[test]
+    fn default_codex_session_does_not_set_a_model() {
+        let ws = TempWorkspace::new("codex-model-default");
+        let env = fake_env(&ws);
+        let OpenedChat { agent, .. } = connect(&ws.dir, &env, ChatStart::New).unwrap();
+        agent
+            .command_sender()
+            .try_send(AgentCommand::Prompt(PromptRequest {
+                text: "hello".into(),
+            }))
+            .unwrap();
+        let recorded: Value =
+            serde_json::from_str(&wait_for_file(&ws.dir.join("turn_start.json"))).unwrap();
+        assert_eq!(recorded["method"], "turn/start");
+        assert!(recorded["params"].get("model").is_none());
+    }
 }

@@ -96,16 +96,23 @@ impl ComposerView {
         let hint = input_hint(*cx.global::<Mode>(), session.read(cx).kind);
         let input = cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder(hint));
         observe_ime_position(&input, window, cx).detach();
-        let (draft, mut last_kind, mut last_usage) = {
+        let (draft, mut last_kind, mut last_usage, mut last_model) = {
             let s = session.read(cx);
-            (s.draft.clone(), s.kind, s.context_usage)
+            (
+                s.draft.clone(),
+                s.kind,
+                s.context_usage,
+                s.model_status(),
+            )
         };
         let mut last_draft = draft.clone();
         input.update(cx, |input, cx| input.set_value(draft, window, cx));
         cx.observe_in(&session, window, move |this, session, window, cx| {
             let s = session.read(cx);
             let draft_changed = s.draft != last_draft;
-            let footer_changed = s.kind != last_kind || s.context_usage != last_usage;
+            let footer_changed = s.kind != last_kind
+                || s.context_usage != last_usage
+                || s.model_status() != last_model;
             if !draft_changed && !footer_changed {
                 return;
             }
@@ -113,6 +120,7 @@ impl ComposerView {
             last_draft = draft.clone();
             last_kind = s.kind;
             last_usage = s.context_usage;
+            last_model = s.model_status();
             if draft_changed && this.input.read(cx).value() != draft {
                 this.input.update(cx, |input, cx| {
                     let mut selection = input.selected_range();
@@ -410,6 +418,7 @@ impl View for Composer {
             let session = state.session.read(cx);
             let agent_name = session.kind.name();
             let context_usage = format_context_usage(session.context_usage.as_ref());
+            let model_status = session.model_status();
             div()
                 .key_context(input_shortcuts::CONTEXT)
                 // Capture Ctrl+Enter before the textarea inserts a newline.
@@ -450,14 +459,32 @@ impl View for Composer {
                 )
                 .child(
                     div()
-                        .id("context-usage")
-                        .role(Role::Status)
-                        .aria_label(context_usage.clone())
-                        .text_xs()
-                        .text_right()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(context_usage)
-                        .test_support(),
+                        .flex()
+                        .justify_end()
+                        .items_center()
+                        .gap_2()
+                        .when_some(model_status, |row, model_status| {
+                            row.child(
+                                div()
+                                    .id("model-status")
+                                    .role(Role::Status)
+                                    .aria_label(model_status.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(model_status)
+                                    .test_support(),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("context-usage")
+                                .role(Role::Status)
+                                .aria_label(context_usage.clone())
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(context_usage)
+                                .test_support(),
+                        ),
                 )
                 .children(state.render_mention(cx))
         })

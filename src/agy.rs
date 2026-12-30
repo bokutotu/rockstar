@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{
     self, AgentBackend, AgentCommand, AgentError, AgentEvent, ChatStart, ContextUsage, Message,
-    OpenedChat, PromptRequest, ResumeTarget, SavedSession,
+    ModelChoice, OpenedChat, PromptRequest, ResumeTarget, SavedSession,
     rpc::{
         JsonRpcFrame as IncomingFrame, LIST_TIMEOUT, LineTransport, OPEN_TIMEOUT, ServerReply,
         parse_jsonrpc_frame, send_jsonrpc_notification, send_jsonrpc_reply, send_jsonrpc_request,
@@ -37,6 +37,8 @@ struct AgyAgent {
     queued: VecDeque<PromptRequest>,
     active: Option<ActivePrompt>,
     transcript_watch: Option<TranscriptWatch>,
+    models: Vec<ModelChoice>,
+    model_set_requests: Vec<(u64, u64, ModelChoice)>,
 }
 
 struct ActivePrompt {
@@ -166,6 +168,8 @@ fn spawn_acp(
         queued: VecDeque::new(),
         active: None,
         transcript_watch: None,
+        models: Vec::new(),
+        model_set_requests: Vec::new(),
     })
 }
 
@@ -229,6 +233,7 @@ impl AgyAgent {
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| anyhow!("agy did not return a sessionId"))?;
                 self.session_id = session_id.to_owned();
+                self.models = parse_agy_models(&response);
                 Ok(Vec::new())
             }
             Some(target_id) => {
@@ -373,6 +378,7 @@ impl AgyAgent {
                 Err(TryRecvError::Closed) => return Ok(()),
                 Err(TryRecvError::Empty) => {
                     if self.active.is_none()
+                        && self.model_set_requests.is_empty()
                         && let Some(prompt) = self.queued.pop_front()
                     {
                         self.start_prompt(prompt, backend)?;
@@ -401,6 +407,32 @@ impl AgyAgent {
             let frame = match incoming {
                 Incoming::Command(Ok(AgentCommand::Prompt(prompt))) => {
                     self.queued.push_back(prompt);
+                    continue;
+                }
+                Incoming::Command(Ok(AgentCommand::ListModels { request_id })) => {
+                    if backend
+                        .events
+                        .try_send(AgentEvent::ModelsListed {
+                            request_id,
+                            result: Ok(self.models.clone()),
+                        })
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Incoming::Command(Ok(AgentCommand::SetModel { request_id, model })) => {
+                    let id = self.next_id();
+                    self.send_request(
+                        id,
+                        "session/set_model",
+                        json!({
+                            "sessionId": self.session_id,
+                            "modelId": model.id,
+                        }),
+                    )?;
+                    self.model_set_requests.push((id, request_id, model));
                     continue;
                 }
                 Incoming::Command(Ok(AgentCommand::Cancel)) => {
@@ -501,6 +533,24 @@ impl AgyAgent {
                     }
                 }
                 IncomingFrame::Response { id, result } => {
+                    if let Some(index) = self
+                        .model_set_requests
+                        .iter()
+                        .position(|(rpc_id, _, _)| *rpc_id == id)
+                    {
+                        let (_, request_id, model) = self.model_set_requests.remove(index);
+                        if backend
+                            .events
+                            .try_send(AgentEvent::ModelChanged {
+                                request_id,
+                                result: result.map(|_| model),
+                            })
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     if self
                         .active
                         .as_ref()
@@ -562,6 +612,30 @@ impl AgyAgent {
     fn send_reply(&mut self, id: Value, reply: ServerReply) -> Result<(), AgentError> {
         send_jsonrpc_reply(&mut self.transport, id, reply)
     }
+}
+
+fn parse_agy_models(response: &Value) -> Vec<ModelChoice> {
+    response
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = model
+                .get("modelId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())?;
+            let label = model
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|label| !label.is_empty())
+                .unwrap_or(id);
+            Some(ModelChoice {
+                id: id.to_owned(),
+                label: label.to_owned(),
+            })
+        })
+        .collect()
 }
 
 fn decode_context_usage(update: &Value) -> Option<ContextUsage> {
@@ -835,4 +909,154 @@ fn cwd_belongs_to(raw_cwd: &str, root: &Path) -> bool {
         return agent::path_belongs_to(&decoded, root);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        ffi::OsString,
+        fs,
+        os::unix::fs::PermissionsExt as _,
+        path::Path,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+    use crate::{
+        agent::{ModelChoice, PromptRequest},
+        devshell::{EnvMap, ResolutionOutcome},
+        test_support::TempWorkspace,
+    };
+
+    const FAKE_AGY: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+while IFS= read -r request; do
+  id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$request" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"session-1","models":{"availableModels":[{"modelId":"model-a","name":"Model A"},{"modelId":"model-b","name":"Model B"}],"currentModelId":"model-a"}}}'
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%s' "$request" > "$dir/set_model.json"
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s' "$request" > "$dir/session_prompt.json"
+      printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#;
+
+    fn fake_env(ws: &TempWorkspace) -> ResolutionOutcome {
+        let executable = ws.write("agy", FAKE_AGY);
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = format!(
+            "{}:{}",
+            ws.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        ResolutionOutcome::Activated(Arc::new(EnvMap::from_pairs(vec![(
+            OsString::from("PATH"),
+            OsString::from(path),
+        )])))
+    }
+
+    fn next_event(events: &async_channel::Receiver<AgentEvent>) -> AgentEvent {
+        let events = events.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(events.recv_blocking());
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for agy event")
+            .expect("agy event channel closed")
+    }
+
+    fn wait_for_file(path: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(contents) = fs::read_to_string(path)
+                && !contents.is_empty()
+            {
+                return contents;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {}", path.display());
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn model_commands_map_to_agy_acp() {
+        let ws = TempWorkspace::new("agy-models");
+        let env = fake_env(&ws);
+        let OpenedChat { mut agent, .. } = connect(&ws.dir, &env, ChatStart::New).unwrap();
+        let commands = agent.command_sender();
+        let events = agent.take_results().unwrap();
+
+        commands
+            .try_send(AgentCommand::ListModels { request_id: 21 })
+            .unwrap();
+        let AgentEvent::ModelsListed { request_id, result } = next_event(&events) else {
+            panic!("expected ModelsListed");
+        };
+        assert_eq!(request_id, 21);
+        assert_eq!(
+            result.unwrap(),
+            vec![
+                ModelChoice {
+                    id: "model-a".into(),
+                    label: "Model A".into(),
+                },
+                ModelChoice {
+                    id: "model-b".into(),
+                    label: "Model B".into(),
+                },
+            ]
+        );
+
+        let chosen = ModelChoice {
+            id: "model-b".into(),
+            label: "Model B".into(),
+        };
+        commands
+            .try_send(AgentCommand::SetModel {
+                request_id: 22,
+                model: chosen.clone(),
+            })
+            .unwrap();
+        let AgentEvent::ModelChanged { request_id, result } = next_event(&events) else {
+            panic!("expected ModelChanged");
+        };
+        assert_eq!(request_id, 22);
+        assert_eq!(result.unwrap(), chosen);
+
+        let recorded: Value =
+            serde_json::from_str(&wait_for_file(&ws.dir.join("set_model.json"))).unwrap();
+        assert_eq!(recorded["method"], "session/set_model");
+        assert_eq!(recorded["params"]["sessionId"], "session-1");
+        assert_eq!(recorded["params"]["modelId"], "model-b");
+    }
+
+    #[test]
+    fn default_agy_session_does_not_set_a_model() {
+        let ws = TempWorkspace::new("agy-model-default");
+        let env = fake_env(&ws);
+        let OpenedChat { agent, .. } = connect(&ws.dir, &env, ChatStart::New).unwrap();
+        agent
+            .command_sender()
+            .try_send(AgentCommand::Prompt(PromptRequest {
+                text: "hello".into(),
+            }))
+            .unwrap();
+        let recorded: Value =
+            serde_json::from_str(&wait_for_file(&ws.dir.join("session_prompt.json"))).unwrap();
+        assert_eq!(recorded["method"], "session/prompt");
+        assert!(!ws.dir.join("set_model.json").exists());
+    }
 }

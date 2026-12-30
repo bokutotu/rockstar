@@ -102,12 +102,27 @@ pub struct PromptRequest {
     pub text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// Backend-private identifier. Rockstar never interprets this value.
+    pub id: String,
+    /// Human-readable label for pickers and status display.
+    pub label: String,
+}
+
 /// One ordered stream keeps cancellation behind earlier submissions and ahead
 /// of prompts explicitly submitted after it.
 #[derive(Debug)]
 pub enum AgentCommand {
     Prompt(PromptRequest),
     Cancel,
+    ListModels {
+        request_id: u64,
+    },
+    SetModel {
+        request_id: u64,
+        model: ModelChoice,
+    },
 }
 
 /// Current context-window usage, not cumulative session token consumption.
@@ -131,6 +146,14 @@ pub enum AgentEvent {
     PromptFinished,
     PromptCancelled,
     PendingPromptsReturned(Vec<String>),
+    ModelsListed {
+        request_id: u64,
+        result: Result<Vec<ModelChoice>, String>,
+    },
+    ModelChanged {
+        request_id: u64,
+        result: Result<ModelChoice, String>,
+    },
     Error(AgentError),
 }
 

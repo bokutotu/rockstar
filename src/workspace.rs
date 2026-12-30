@@ -36,6 +36,7 @@ mod edits;
 mod focus;
 mod items;
 mod pane_picker;
+mod model;
 mod picker;
 mod resume;
 mod terminal;
@@ -641,6 +642,7 @@ impl Tab {
         let root = self.root.clone();
         let devshell = self.devshell.clone();
         let connect = self.connect.clone();
+        let new_session = matches!(start, ChatStart::New);
         let connecting = cx.background_spawn(async move { connect(kind, &root, &devshell, start) });
         cx.spawn_in(window, async move |this, cx| {
             let result = connecting.await;
@@ -675,14 +677,30 @@ impl Tab {
                                 this.next_chat_number(kind, Some(session.entity_id()), cx)
                             };
                             session.update(cx, |session, cx| {
-                                session.replace(opened, kind, number, prompt_sent, window, cx)
+                                session.replace(
+                                    opened,
+                                    kind,
+                                    number,
+                                    prompt_sent,
+                                    new_session,
+                                    window,
+                                    cx,
+                                )
                             });
                         }
                     }
                     (Ok(opened), None) => {
                         let number = this.next_chat_number(kind, None, cx);
                         let session = cx.new(|cx| {
-                            ChatSession::new(opened, kind, number, prompt_sent, window, cx)
+                            ChatSession::new(
+                                opened,
+                                kind,
+                                number,
+                                prompt_sent,
+                                new_session,
+                                window,
+                                cx,
+                            )
                         });
                         let id = this.register_item(OpenItem::Chat(session), cx);
                         this.show_item(pane.entity_id(), id, window, cx);

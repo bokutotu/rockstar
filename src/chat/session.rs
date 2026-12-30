@@ -5,9 +5,25 @@ use gpui_kit::{
 };
 
 use crate::agent::{
-    AgentCommand, AgentError, AgentEvent, AgentKind, ContextUsage, Message, OpenedChat,
+    AgentCommand, AgentError, AgentEvent, AgentKind, ContextUsage, Message, ModelChoice, OpenedChat,
     PromptRequest,
 };
+
+#[derive(Debug)]
+pub(crate) enum ModelListState {
+    Idle,
+    Loading { request_id: u64 },
+    Loaded(Vec<ModelChoice>),
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub(crate) enum ModelApplyState {
+    Idle,
+    Applying { request_id: u64 },
+    Applied,
+    Failed(String),
+}
 
 /// A conversation and draft shared by every pane displaying this session.
 /// The single receiver lives here, not in a view: splitting must not distribute
@@ -22,6 +38,12 @@ pub(crate) struct ChatSession {
     /// Current tool or compaction activity; never part of history.
     pub(super) activity: Option<String>,
     pub(super) context_usage: Option<ContextUsage>,
+    model: Option<ModelChoice>,
+    model_known: bool,
+    model_editable: bool,
+    model_list: ModelListState,
+    model_apply: ModelApplyState,
+    next_model_request: u64,
     commands: Sender<AgentCommand>,
     /// Count from submission, including prompts queued behind the active one.
     outstanding_prompts: usize,
@@ -45,6 +67,7 @@ impl ChatSession {
         kind: AgentKind,
         number: usize,
         prompt_sent: bool,
+        new_session: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -91,6 +114,9 @@ impl ChatSession {
                 this.finish_prompt(cx);
                 this.outstanding_prompts = 0;
                 this.set_context_usage(None, cx);
+                let message = this.kind.disconnected_message();
+                this.fail_pending_model_operations(message);
+                cx.notify();
             });
         });
         Self {
@@ -101,6 +127,12 @@ impl ChatSession {
             draft: "".into(),
             activity: None,
             context_usage: None,
+            model: None,
+            model_known: new_session,
+            model_editable: new_session && !prompt_sent,
+            model_list: ModelListState::Idle,
+            model_apply: ModelApplyState::Idle,
+            next_model_request: 0,
             commands: agent.command_sender(),
             outstanding_prompts: usize::from(prompt_sent),
             assistant: None,
@@ -119,11 +151,12 @@ impl ChatSession {
         kind: AgentKind,
         number: usize,
         prompt_sent: bool,
+        new_session: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Dropping the old receiver task prevents late replies from entering the new chat.
-        *self = Self::new(opened, kind, number, prompt_sent, window, cx);
+        *self = Self::new(opened, kind, number, prompt_sent, new_session, window, cx);
         cx.emit(ConversationChange::Reset(self.messages.clone()));
         cx.notify();
     }
@@ -132,10 +165,74 @@ impl ChatSession {
         self.outstanding_prompts > 0
     }
 
+    pub(crate) fn can_select_model(&self) -> bool {
+        self.model_editable
+    }
+
+    pub(crate) fn model(&self) -> Option<&ModelChoice> {
+        self.model.as_ref()
+    }
+
+    pub(crate) fn model_status(&self) -> Option<String> {
+        self.model_known.then(|| {
+            self.model
+                .as_ref()
+                .map(|model| format!("Model: {}", model.label))
+                .unwrap_or_else(|| "Model: Default".into())
+        })
+    }
+
+    pub(crate) fn model_list_state(&self) -> &ModelListState {
+        &self.model_list
+    }
+
+    pub(crate) fn model_apply_state(&self) -> &ModelApplyState {
+        &self.model_apply
+    }
+
+    pub(crate) fn start_model_list(&mut self, cx: &mut Context<Self>) {
+        self.next_model_request += 1;
+        let request_id = self.next_model_request;
+        self.model_list = ModelListState::Loading { request_id };
+        self.model_apply = ModelApplyState::Idle;
+        if self
+            .commands
+            .try_send(AgentCommand::ListModels { request_id })
+            .is_err()
+        {
+            self.model_list = ModelListState::Failed(self.kind.disconnected_message());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_model(&mut self, model: ModelChoice, cx: &mut Context<Self>) {
+        self.next_model_request += 1;
+        let request_id = self.next_model_request;
+        self.model_apply = ModelApplyState::Applying { request_id };
+        if self
+            .commands
+            .try_send(AgentCommand::SetModel { request_id, model })
+            .is_err()
+        {
+            self.model_apply = ModelApplyState::Failed(self.kind.disconnected_message());
+        }
+        cx.notify();
+    }
+
+    fn fail_pending_model_operations(&mut self, message: String) {
+        if matches!(self.model_list, ModelListState::Loading { .. }) {
+            self.model_list = ModelListState::Failed(message.clone());
+        }
+        if matches!(self.model_apply, ModelApplyState::Applying { .. }) {
+            self.model_apply = ModelApplyState::Failed(message);
+        }
+    }
+
     pub(super) fn submit(&mut self, text: String) -> Result<(), AgentError> {
         self.commands
             .try_send(AgentCommand::Prompt(PromptRequest { text }))
             .map_err(|_| anyhow::anyhow!(self.kind.disconnected_message()))?;
+        self.model_editable = false;
         self.outstanding_prompts += 1;
         Ok(())
     }
@@ -242,9 +339,39 @@ impl ChatSession {
                 let draft = restore_pending_prompts(&self.draft, &prompts);
                 self.set_draft(draft.into(), cx);
             }
+            AgentEvent::ModelsListed { request_id, result } => {
+                if matches!(
+                    self.model_list,
+                    ModelListState::Loading { request_id: current } if current == request_id
+                ) {
+                    self.model_list = match result {
+                        Ok(models) => ModelListState::Loaded(models),
+                        Err(error) => ModelListState::Failed(error),
+                    };
+                    cx.notify();
+                }
+            }
+            AgentEvent::ModelChanged { request_id, result } => {
+                if matches!(
+                    self.model_apply,
+                    ModelApplyState::Applying { request_id: current, .. } if current == request_id
+                ) {
+                    match result {
+                        Ok(model) => {
+                            self.model = Some(model);
+                            self.model_apply = ModelApplyState::Applied;
+                        }
+                        Err(error) => self.model_apply = ModelApplyState::Failed(error),
+                    }
+                    cx.notify();
+                }
+            }
             AgentEvent::Error(error) => {
+                let message = error.to_string();
+                self.fail_pending_model_operations(message.clone());
                 self.finish_prompt(cx);
-                window.push_notification(Notification::error(error.to_string()), cx);
+                window.push_notification(Notification::error(message), cx);
+                cx.notify();
             }
         }
     }
